@@ -2,15 +2,15 @@
 #
 #   CXCANBCEXT - library pentru CXCANBC
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5.2
+#   Version: 17.5.3
 #   Fara launch point. Invocare:
 #     ctx = HashMap(); ctx.put("stmt", s); ctx.put("ext_action", "..."); ...
 #     out = service.invokeScript("CXCANBCEXT", ctx)
 #
 #   ext_action:
-#     cancelled     - stmt, invuseid, invusenum
+#     cancelled     - stmt, invuseid, invusenum [, siteid]
 #                     cleanup leftovers pe bon CANCELLED
-#     assert_clean  - stmt, invuseid
+#     assert_clean  - stmt, invuseid [, invusenum, siteid]
 #                     raise daca mai exista leftovers
 #     build_cxcurbal - stmt, partitions, target_ids
 #                     seteaza cxcurbal_plan in context (out.get)
@@ -18,6 +18,8 @@
 #
 #   Leftovers (scan/delete): MATUSETRANS, MATRECTRANS, CXSTOCURI,
 #   ASSETTRANS, CXFOLOSINTA dest + REOPEN sursa, INVUSELINESPLIT.
+#   INVUSELINESPLIT se leaga prin MAT*.INVUSELINESPLITID (nu prin
+#   INVUSELINE.INVUSEID — coloana nu e folosita/valida in schema CFR).
 #   Fara INVBALANCES / INVLIFOFIFOCOST / ASSET.LOCATION / INVUSELINE.
 #
 ###############################################
@@ -31,11 +33,19 @@ def _sql_ids(stmt, sql):
     while rs.next(): ids.append(rs.getLong(1))
     rs.close(); return ids
 
-def scan_invuse_leftovers(stmt, target_invuseid):
+def scan_invuse_leftovers(stmt, target_invuseid, target_invusenum=None, target_siteid=None):
     """Resturi pe obiectele pe care le atingem la anulare COMPLETE/SHIPPED (rapoarte)."""
     matuse_ids = _sql_ids(stmt, "SELECT MATUSETRANSID FROM MATUSETRANS WHERE INVUSEID=%s ORDER BY MATUSETRANSID" % str(target_invuseid))
     matrec_ids = _sql_ids(stmt, "SELECT MATRECTRANSID FROM MATRECTRANS WHERE INVUSEID=%s ORDER BY MATRECTRANSID" % str(target_invuseid))
-    split_ids = _sql_ids(stmt, ( "SELECT S.INVUSELINESPLITID FROM INVUSELINESPLIT S " "WHERE S.INVUSELINEID IN (SELECT L.INVUSELINEID FROM INVUSELINE L WHERE L.INVUSEID=%s) " "ORDER BY S.INVUSELINESPLITID" % str(target_invuseid) ))
+    # INVUSELINESPLIT nu are INVUSEID; legatura e MAT*.INVUSELINESPLITID (ca in MATUSETRANS).
+    split_ids = _sql_ids(stmt, ( "SELECT INVUSELINESPLITID FROM MATUSETRANS " "WHERE INVUSEID=%s AND INVUSELINESPLITID IS NOT NULL " "UNION " "SELECT INVUSELINESPLITID FROM MATRECTRANS " "WHERE INVUSEID=%s AND INVUSELINESPLITID IS NOT NULL" % (str(target_invuseid), str(target_invuseid)) ))
+    # Dupa stergerea MAT*, spliturile orfane se mai gasesc pe INVUSELINE via INVUSENUM+SITEID.
+    if target_invusenum and target_siteid:
+        extra_splits = _sql_ids(stmt, ( "SELECT S.INVUSELINESPLITID FROM INVUSELINESPLIT S " "WHERE S.INVUSELINEID IN (" "SELECT L.INVUSELINEID FROM INVUSELINE L " "WHERE L.INVUSENUM='%s' AND L.SITEID='%s')" % ( str(target_invusenum).replace("'", "''"), str(target_siteid).replace("'", "''") ) ))
+        seen = set([int(x) for x in split_ids])
+        for sid in extra_splits:
+            if int(sid) not in seen:
+                split_ids.append(sid); seen.add(int(sid))
     cx_matuse = 0; cx_matrec = 0; assettrans_n = 0; cxfol_dest_n = 0; cxfol_reopen_ids = []
     if len(matuse_ids) > 0:
         csv = ",".join([str(x) for x in matuse_ids])
@@ -108,21 +118,21 @@ def cleanup_cancelled_leftovers(stmt, info):
         if deleted_split != len(split_ids):
             raise Exception("V17.5.2: INVUSELINESPLIT DELETE a sters %s, asteptat %s" % (str(deleted_split), str(len(split_ids))))
 
-def run_cancelled_leftover_cleanup(stmt, target_invuseid, target_invusenum):
-    leftover_info = scan_invuse_leftovers(stmt, target_invuseid)
+def run_cancelled_leftover_cleanup(stmt, target_invuseid, target_invusenum, target_siteid=None):
+    leftover_info = scan_invuse_leftovers(stmt, target_invuseid, target_invusenum, target_siteid)
     service.log_info('*** V17.5 CANCELLED leftover scan: %s ***' % format_leftover_summary(leftover_info))
     if leftover_info["total"] == 0:
         service.error("CXANULARE", "NECESITASUPORT", [target_invusenum, "Bonul e deja CANCELLED si nu mai are resturi pe MATUSETRANS/MATRECTRANS/CXSTOCURI/ASSETTRANS/CXFOLOSINTA/INVUSELINESPLIT (legate de INVUSEID). Daca apar in rapoarte CXFOLOSINTA fara MATRECTRANS, necesita verificare manuala."])
     cleanup_cancelled_leftovers(stmt, leftover_info)
-    post_leftover = scan_invuse_leftovers(stmt, target_invuseid)
+    post_leftover = scan_invuse_leftovers(stmt, target_invuseid, target_invusenum, target_siteid)
     if post_leftover["total"] != 0:
         raise Exception("V17.5 POSTCHECK leftovers ramase: %s" % format_leftover_summary(post_leftover))
     service.log_info('*** V17.5 CANCELLED leftover cleanup OK - Bon: %s ***' % target_invusenum)
     service.log_info('*** V17.5 CHECK MANUAL: INVBALANCES / INVLIFOFIFOCOST / ASSET.LOCATION ***')
     return format_leftover_summary(leftover_info)
 
-def assert_no_leftovers(stmt, target_invuseid):
-    post_leftover = scan_invuse_leftovers(stmt, target_invuseid)
+def assert_no_leftovers(stmt, target_invuseid, target_invusenum=None, target_siteid=None):
+    post_leftover = scan_invuse_leftovers(stmt, target_invuseid, target_invusenum, target_siteid)
     service.log_info('*** V17.5 POSTCHECK leftovers: %s ***' % format_leftover_summary(post_leftover))
     if post_leftover["total"] != 0:
         raise Exception("V17.5 POSTCHECK leftovers dupa anulare: %s" % format_leftover_summary(post_leftover))
@@ -171,10 +181,18 @@ try:
     _dispatch = ext_action
 except NameError:
     _dispatch = None
+try:
+    _siteid = siteid
+except NameError:
+    _siteid = None
+try:
+    _invusenum = invusenum
+except NameError:
+    _invusenum = None
 if _dispatch == "cancelled":
-    leftover_summary = run_cancelled_leftover_cleanup(stmt, invuseid, invusenum)
+    leftover_summary = run_cancelled_leftover_cleanup(stmt, invuseid, invusenum, _siteid)
 elif _dispatch == "assert_clean":
-    leftover_summary = assert_no_leftovers(stmt, invuseid)
+    leftover_summary = assert_no_leftovers(stmt, invuseid, _invusenum, _siteid)
 elif _dispatch == "build_cxcurbal":
     cxcurbal_plan = build_cxcurbal_rebase_plan(stmt, partitions, target_ids)
 elif _dispatch == "apply_cxcurbal":

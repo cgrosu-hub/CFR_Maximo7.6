@@ -2,13 +2,14 @@
 #
 #   CXCANBC script - INVUSE
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5.2 DRAFT - INVUSELINESPLIT DELETE in toate ramurile de anulare
+#   Version: 17.5.3 DRAFT - INVUSELINESPLIT via MAT*.INVUSELINESPLITID
 #   Launchpoint: Buton CXCANBC de pe Bon Consum (INVUSE)
 #   Anulare Bon Consum / Transfer CFR
 #   Library: CXCANBCEXT (fara launch point) via service.invokeScript
 #   v17.5 CANCELLED leftovers + postcheck COMPLETE/SHIPPED
 #   v17.5.2: sterge INVUSELINESPLIT pe COMPLETE/SHIPPED/CANCELLED leftovers
-#            (INVUSELINE ramane pe bonul CANCELLED)
+#   v17.5.3: splituri gasite prin MATUSETRANS/MATRECTRANS.INVUSELINESPLITID
+#            (nu INVUSELINE.INVUSEID)
 #
 ###############################################
 from psdi.server import MXServer
@@ -19,10 +20,10 @@ from java.math import BigDecimal
 from java.util import HashMap
 mxserver = MXServer.getMXServer(); userInfo = mxserver.getSystemUserInfo(); service.log_info('*** Starting Script CXCANBC - INVUSE ***')
 def _ext_cancelled():
-    ctx = HashMap(); ctx.put("ext_action", "cancelled"); ctx.put("stmt", s); ctx.put("invuseid", invuseid); ctx.put("invusenum", invusenum)
+    ctx = HashMap(); ctx.put("ext_action", "cancelled"); ctx.put("stmt", s); ctx.put("invuseid", invuseid); ctx.put("invusenum", invusenum); ctx.put("siteid", siteid)
     return service.invokeScript("CXCANBCEXT", ctx)
 def _ext_assert_clean():
-    ctx = HashMap(); ctx.put("ext_action", "assert_clean"); ctx.put("stmt", s); ctx.put("invuseid", invuseid)
+    ctx = HashMap(); ctx.put("ext_action", "assert_clean"); ctx.put("stmt", s); ctx.put("invuseid", invuseid); ctx.put("invusenum", invusenum); ctx.put("siteid", siteid)
     return service.invokeScript("CXCANBCEXT", ctx)
 def _ext_build_cxcurbal(partitions, target_ids):
     ctx = HashMap(); ctx.put("ext_action", "build_cxcurbal"); ctx.put("stmt", s); ctx.put("partitions", partitions); ctx.put("target_ids", target_ids)
@@ -430,12 +431,13 @@ try:
                     for (lifocostid, layer_qty) in fifo_rows:
                         if qty_to_restore <= 0: break
                         inc = qty_to_restore; lifoUpdate = ( "UPDATE INVLIFOFIFOCOST " "SET QUANTITY = QUANTITY + %s " "WHERE INVLIFOFIFOCOSTID = %s" % (str(inc), str(lifocostid)) ); service.log_info('*** INVLIFOFIFOCOST UPDATE *** ' + lifoUpdate); s.execute(lifoUpdate); qty_to_restore = qty_to_restore - inc
-            # 3.5 Stergeri / update-uri COMPLETE (v17.5.2: sterge INVUSELINESPLIT; pastram INVUSELINE)
+            # 3.5 Stergeri / update-uri COMPLETE (v17.5.3: sterge INVUSELINESPLIT; pastram INVUSELINE)
             # Notă: ramura e inca dead-code (raise deasupra).
             cxstocuriDelete = ( "DELETE FROM CXSTOCURI " "WHERE CXREFMBO = 'MATUSETRANS' " "AND CXREFID IN (" "    SELECT M.MATUSETRANSID " "    FROM MATUSETRANS M " "    WHERE M.INVUSEID = %s)" % str(invuseid) ); service.log_info('*** CXSTOCURI DELETE *** ' + cxstocuriDelete); s.execute(cxstocuriDelete)
+            # Spliturile inainte de MATUSETRANS (legatura e MATUSETRANS.INVUSELINESPLITID).
+            invuselinesplitDelete = ( "DELETE FROM INVUSELINESPLIT WHERE INVUSELINESPLITID IN (" "SELECT INVUSELINESPLITID FROM MATUSETRANS WHERE INVUSEID=%s AND INVUSELINESPLITID IS NOT NULL)" % str(invuseid) ); service.log_info('*** V17.5.3 INVUSELINESPLIT DELETE *** ' + invuselinesplitDelete); s.execute(invuselinesplitDelete)
             matusetransDelete = ( "DELETE FROM MATUSETRANS " "WHERE INVUSEID = %s" % str(invuseid) ); service.log_info('*** MATUSETRANS DELETE *** ' + matusetransDelete); s.execute(matusetransDelete)
-            invuselinesplitDelete = ( "DELETE FROM INVUSELINESPLIT WHERE INVUSELINEID IN (" "SELECT INVUSELINEID FROM INVUSELINE WHERE INVUSEID=%s)" % str(invuseid) ); service.log_info('*** V17.5.2 INVUSELINESPLIT DELETE *** ' + invuselinesplitDelete); s.execute(invuselinesplitDelete)
-            service.log_info('*** V17.5.2 KEEP INVUSELINE pe bon CANCELLED ***')
+            service.log_info('*** V17.5.3 KEEP INVUSELINE pe bon CANCELLED ***')
             invusestatusInsert = ( "INSERT INTO INVUSESTATUS (INVUSESTATUSID, INVUSENUM, SITEID, ORGID, STATUS, CHANGEDATE, CHANGEBY) " "VALUES (NEXT VALUE FOR INVUSESTATUSSEQ, '%s', '%s', '%s', 'CANCELLED', CURRENT TIMESTAMP, '%s')" % (invusenum.replace("'", "''"), siteid.replace("'", "''"), orgid.replace("'", "''"), userInfo.getUserName().replace("'", "''")) ); service.log_info('*** V16 INVUSESTATUS CANCELLED INSERT *** ' + invusestatusInsert); s.execute(invusestatusInsert)
             invuseUpdate = ( "UPDATE INVUSE " "SET STATUS = 'CANCELLED', STATUSDATE = CURRENT TIMESTAMP " "WHERE INVUSEID = %s" % str(invuseid) ); service.log_info('*** V16 INVUSE UPDATE -> CANCELLED *** ' + invuseUpdate); s.execute(invuseUpdate)
     # 4. Anulare Transfer - status SHIPPED
