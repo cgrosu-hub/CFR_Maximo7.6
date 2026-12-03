@@ -2,11 +2,13 @@
 #
 #   CXCANBC script - INVUSE
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5.1 DRAFT - leftovers/CXCURBAL in library CXCANBCEXT
+#   Version: 17.5.2 DRAFT - INVUSELINESPLIT DELETE in toate ramurile de anulare
 #   Launchpoint: Buton CXCANBC de pe Bon Consum (INVUSE)
 #   Anulare Bon Consum / Transfer CFR
 #   Library: CXCANBCEXT (fara launch point) via service.invokeScript
 #   v17.5 CANCELLED leftovers + postcheck COMPLETE/SHIPPED
+#   v17.5.2: sterge INVUSELINESPLIT pe COMPLETE/SHIPPED/CANCELLED leftovers
+#            (INVUSELINE ramane pe bonul CANCELLED)
 #
 ###############################################
 from psdi.server import MXServer
@@ -428,11 +430,12 @@ try:
                     for (lifocostid, layer_qty) in fifo_rows:
                         if qty_to_restore <= 0: break
                         inc = qty_to_restore; lifoUpdate = ( "UPDATE INVLIFOFIFOCOST " "SET QUANTITY = QUANTITY + %s " "WHERE INVLIFOFIFOCOSTID = %s" % (str(inc), str(lifocostid)) ); service.log_info('*** INVLIFOFIFOCOST UPDATE *** ' + lifoUpdate); s.execute(lifoUpdate); qty_to_restore = qty_to_restore - inc
-            # 3.5 Stergeri / update-uri COMPLETE (v16: pastram linii; STATUS=CANCELLED)
-            # Notă: ramura e inca dead-code (raise deasupra); aliniata deja la v16.
+            # 3.5 Stergeri / update-uri COMPLETE (v17.5.2: sterge INVUSELINESPLIT; pastram INVUSELINE)
+            # Notă: ramura e inca dead-code (raise deasupra).
             cxstocuriDelete = ( "DELETE FROM CXSTOCURI " "WHERE CXREFMBO = 'MATUSETRANS' " "AND CXREFID IN (" "    SELECT M.MATUSETRANSID " "    FROM MATUSETRANS M " "    WHERE M.INVUSEID = %s)" % str(invuseid) ); service.log_info('*** CXSTOCURI DELETE *** ' + cxstocuriDelete); s.execute(cxstocuriDelete)
             matusetransDelete = ( "DELETE FROM MATUSETRANS " "WHERE INVUSEID = %s" % str(invuseid) ); service.log_info('*** MATUSETRANS DELETE *** ' + matusetransDelete); s.execute(matusetransDelete)
-            service.log_info('*** V16 KEEP INVUSELINESPLIT + INVUSELINE pe bon CANCELLED ***')
+            invuselinesplitDelete = ( "DELETE FROM INVUSELINESPLIT WHERE INVUSELINEID IN (" "SELECT INVUSELINEID FROM INVUSELINE WHERE INVUSEID=%s)" % str(invuseid) ); service.log_info('*** V17.5.2 INVUSELINESPLIT DELETE *** ' + invuselinesplitDelete); s.execute(invuselinesplitDelete)
+            service.log_info('*** V17.5.2 KEEP INVUSELINE pe bon CANCELLED ***')
             invusestatusInsert = ( "INSERT INTO INVUSESTATUS (INVUSESTATUSID, INVUSENUM, SITEID, ORGID, STATUS, CHANGEDATE, CHANGEBY) " "VALUES (NEXT VALUE FOR INVUSESTATUSSEQ, '%s', '%s', '%s', 'CANCELLED', CURRENT TIMESTAMP, '%s')" % (invusenum.replace("'", "''"), siteid.replace("'", "''"), orgid.replace("'", "''"), userInfo.getUserName().replace("'", "''")) ); service.log_info('*** V16 INVUSESTATUS CANCELLED INSERT *** ' + invusestatusInsert); s.execute(invusestatusInsert)
             invuseUpdate = ( "UPDATE INVUSE " "SET STATUS = 'CANCELLED', STATUSDATE = CURRENT TIMESTAMP " "WHERE INVUSEID = %s" % str(invuseid) ); service.log_info('*** V16 INVUSE UPDATE -> CANCELLED *** ' + invuseUpdate); s.execute(invuseUpdate)
     # 4. Anulare Transfer - status SHIPPED
@@ -788,8 +791,12 @@ try:
         matrectransDelete = ( "DELETE FROM MATRECTRANS WHERE MATRECTRANSID IN (%s)" % ids_csv ); service.log_info('*** V13.9.1 MATRECTRANS DELETE VALIDATED *** ' + matrectransDelete); deleted_matrec = s.executeUpdate(matrectransDelete)
         if deleted_matrec != len(validated_matrectrans_ids):
             raise Exception( "CXCANBC v13.9.1: MATRECTRANS DELETE a sters %s randuri, asteptat %s" % (str(deleted_matrec), str(len(validated_matrectrans_ids))) )
-        # 4.12/4.13 v16: pastram INVUSELINESPLIT + INVUSELINE pe bonul CANCELLED.
-        service.log_info('*** V16 KEEP INVUSELINESPLIT (count=%s) INVUSELINE (count=%s) ***' % (str(split_count_expected), str(line_count_expected)))
+        # 4.12 v17.5.2: stergem INVUSELINESPLIT; INVUSELINE ramane pe bonul CANCELLED.
+        if split_count_expected > 0:
+            invuselinesplitDelete = ( "DELETE FROM INVUSELINESPLIT WHERE INVUSELINEID IN (%s)" % shipped_line_ids_csv ); service.log_info('*** V17.5.2 SHIPPED INVUSELINESPLIT DELETE *** ' + invuselinesplitDelete)
+            if s.executeUpdate(invuselinesplitDelete) != split_count_expected:
+                raise Exception("INVUSELINESPLIT DELETE nu a sters toate randurile bonului (asteptat %s)" % str(split_count_expected))
+        service.log_info('*** V17.5.2 KEEP INVUSELINE (count=%s) ***' % str(line_count_expected))
         # 4.14 Adaugam CANCELLED in istoric (nu stergem SHIPPED).
         invusestatusInsert = ( "INSERT INTO INVUSESTATUS (INVUSESTATUSID, INVUSENUM, SITEID, ORGID, STATUS, CHANGEDATE, CHANGEBY) " "VALUES (NEXT VALUE FOR INVUSESTATUSSEQ, '%s', '%s', '%s', 'CANCELLED', CURRENT TIMESTAMP, '%s')" % (invusenum.replace("'", "''"), siteid.replace("'", "''"), orgid.replace("'", "''"), userInfo.getUserName().replace("'", "''")) )
         service.log_info('*** V16 INVUSESTATUS CANCELLED INSERT *** ' + invusestatusInsert)

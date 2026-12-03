@@ -2,7 +2,7 @@
 #
 #   CXCANBCEXT - library pentru CXCANBC
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5
+#   Version: 17.5.2
 #   Fara launch point. Invocare:
 #     ctx = HashMap(); ctx.put("stmt", s); ctx.put("ext_action", "..."); ...
 #     out = service.invokeScript("CXCANBCEXT", ctx)
@@ -17,8 +17,8 @@
 #     apply_cxcurbal - stmt, cxcurbal_plan
 #
 #   Leftovers (scan/delete): MATUSETRANS, MATRECTRANS, CXSTOCURI,
-#   ASSETTRANS, CXFOLOSINTA dest + REOPEN sursa.
-#   Fara INVBALANCES / INVLIFOFIFOCOST / ASSET.LOCATION.
+#   ASSETTRANS, CXFOLOSINTA dest + REOPEN sursa, INVUSELINESPLIT.
+#   Fara INVBALANCES / INVLIFOFIFOCOST / ASSET.LOCATION / INVUSELINE.
 #
 ###############################################
 from java.math import BigDecimal
@@ -35,6 +35,7 @@ def scan_invuse_leftovers(stmt, target_invuseid):
     """Resturi pe obiectele pe care le atingem la anulare COMPLETE/SHIPPED (rapoarte)."""
     matuse_ids = _sql_ids(stmt, "SELECT MATUSETRANSID FROM MATUSETRANS WHERE INVUSEID=%s ORDER BY MATUSETRANSID" % str(target_invuseid))
     matrec_ids = _sql_ids(stmt, "SELECT MATRECTRANSID FROM MATRECTRANS WHERE INVUSEID=%s ORDER BY MATRECTRANSID" % str(target_invuseid))
+    split_ids = _sql_ids(stmt, ( "SELECT S.INVUSELINESPLITID FROM INVUSELINESPLIT S " "WHERE S.INVUSELINEID IN (SELECT L.INVUSELINEID FROM INVUSELINE L WHERE L.INVUSEID=%s) " "ORDER BY S.INVUSELINESPLITID" % str(target_invuseid) ))
     cx_matuse = 0; cx_matrec = 0; assettrans_n = 0; cxfol_dest_n = 0; cxfol_reopen_ids = []
     if len(matuse_ids) > 0:
         csv = ",".join([str(x) for x in matuse_ids])
@@ -45,15 +46,15 @@ def scan_invuse_leftovers(stmt, target_invuseid):
         assettrans_n = _sql_count(stmt, "SELECT COUNT(*) FROM ASSETTRANS WHERE MATRECTRANSID IN (%s)" % csv)
         cxfol_dest_n = _sql_count(stmt, "SELECT COUNT(*) FROM CXFOLOSINTA WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)" % csv)
         cxfol_reopen_ids = _sql_ids(stmt, ( "SELECT CXFOLOSINTAID FROM CXFOLOSINTA WHERE (" " (CXREFMBOTO='MATRECTRANS' AND CXREFIDTO IN (%s)) OR " " (CXREFMBOTO='CXFOLOSINTA' AND CXREFIDTO IN (" "SELECT CXFOLOSINTAID FROM CXFOLOSINTA WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)))" ") ORDER BY CXFOLOSINTAID" % (csv, csv) ))
-    total = len(matuse_ids) + len(matrec_ids) + cx_matuse + cx_matrec + assettrans_n + cxfol_dest_n
-    return { "matuse_ids": matuse_ids, "matrec_ids": matrec_ids, "cx_matuse": cx_matuse, "cx_matrec": cx_matrec, "assettrans_n": assettrans_n, "cxfol_dest_n": cxfol_dest_n, "cxfol_reopen_ids": cxfol_reopen_ids, "total": total }
+    total = len(matuse_ids) + len(matrec_ids) + cx_matuse + cx_matrec + assettrans_n + cxfol_dest_n + len(split_ids)
+    return { "matuse_ids": matuse_ids, "matrec_ids": matrec_ids, "split_ids": split_ids, "cx_matuse": cx_matuse, "cx_matrec": cx_matrec, "assettrans_n": assettrans_n, "cxfol_dest_n": cxfol_dest_n, "cxfol_reopen_ids": cxfol_reopen_ids, "total": total }
 
 def format_leftover_summary(info):
-    return ( "MATUSETRANS=%s MATRECTRANS=%s CXSTOCURI(MATUSE)=%s CXSTOCURI(MATREC)=%s " "ASSETTRANS=%s CXFOLOSINTA(dest)=%s CXFOLOSINTA(reopen)=%s" % ( str(len(info["matuse_ids"])), str(len(info["matrec_ids"])), str(info["cx_matuse"]), str(info["cx_matrec"]), str(info["assettrans_n"]), str(info["cxfol_dest_n"]), str(len(info["cxfol_reopen_ids"])) ) )
+    return ( "MATUSETRANS=%s MATRECTRANS=%s CXSTOCURI(MATUSE)=%s CXSTOCURI(MATREC)=%s " "ASSETTRANS=%s CXFOLOSINTA(dest)=%s CXFOLOSINTA(reopen)=%s INVUSELINESPLIT=%s" % ( str(len(info["matuse_ids"])), str(len(info["matrec_ids"])), str(info["cx_matuse"]), str(info["cx_matrec"]), str(info["assettrans_n"]), str(info["cxfol_dest_n"]), str(len(info["cxfol_reopen_ids"])), str(len(info["split_ids"])) ) )
 
 def cleanup_cancelled_leftovers(stmt, info):
     """Curata resturile de raport/istoric pe INVUSEID. Fara stoc/FIFO/ASSET.LOCATION."""
-    matrec_ids = info["matrec_ids"]; matuse_ids = info["matuse_ids"]; reopen_ids = info["cxfol_reopen_ids"]
+    matrec_ids = info["matrec_ids"]; matuse_ids = info["matuse_ids"]; reopen_ids = info["cxfol_reopen_ids"]; split_ids = info["split_ids"]
     if len(reopen_ids) > 0:
         reopen_csv = ",".join([str(x) for x in reopen_ids])
         reopen_sql = ( "UPDATE CXFOLOSINTA SET CXLADATA=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL " "WHERE CXFOLOSINTAID IN (%s) AND (CXREFMBOTO='MATRECTRANS' OR CXREFMBOTO='CXFOLOSINTA')" % reopen_csv )
@@ -98,12 +99,20 @@ def cleanup_cancelled_leftovers(stmt, info):
         deleted_matuse = stmt.executeUpdate(matuse_del)
         if deleted_matuse != len(matuse_ids):
             raise Exception("V17.5: MATUSETRANS DELETE a sters %s, asteptat %s" % (str(deleted_matuse), str(len(matuse_ids))))
+    # Dupa MAT*: stergem spliturile (referite de MATRECTRANS/MATUSETRANS). INVUSELINE ramane.
+    if len(split_ids) > 0:
+        split_csv = ",".join([str(x) for x in split_ids])
+        split_del = "DELETE FROM INVUSELINESPLIT WHERE INVUSELINESPLITID IN (%s)" % split_csv
+        service.log_info('*** V17.5.2 LEFTOVER INVUSELINESPLIT DELETE *** ' + split_del)
+        deleted_split = stmt.executeUpdate(split_del)
+        if deleted_split != len(split_ids):
+            raise Exception("V17.5.2: INVUSELINESPLIT DELETE a sters %s, asteptat %s" % (str(deleted_split), str(len(split_ids))))
 
 def run_cancelled_leftover_cleanup(stmt, target_invuseid, target_invusenum):
     leftover_info = scan_invuse_leftovers(stmt, target_invuseid)
     service.log_info('*** V17.5 CANCELLED leftover scan: %s ***' % format_leftover_summary(leftover_info))
     if leftover_info["total"] == 0:
-        service.error("CXANULARE", "NECESITASUPORT", [target_invusenum, "Bonul e deja CANCELLED si nu mai are resturi pe MATUSETRANS/MATRECTRANS/CXSTOCURI/ASSETTRANS/CXFOLOSINTA (legate de INVUSEID). Daca apar in rapoarte CXFOLOSINTA fara MATRECTRANS, necesita verificare manuala."])
+        service.error("CXANULARE", "NECESITASUPORT", [target_invusenum, "Bonul e deja CANCELLED si nu mai are resturi pe MATUSETRANS/MATRECTRANS/CXSTOCURI/ASSETTRANS/CXFOLOSINTA/INVUSELINESPLIT (legate de INVUSEID). Daca apar in rapoarte CXFOLOSINTA fara MATRECTRANS, necesita verificare manuala."])
     cleanup_cancelled_leftovers(stmt, leftover_info)
     post_leftover = scan_invuse_leftovers(stmt, target_invuseid)
     if post_leftover["total"] != 0:
