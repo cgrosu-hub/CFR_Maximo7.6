@@ -2,7 +2,7 @@
 #
 #   CXCANBC script - INVUSE
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.4 DRAFT - rotating: fara blocare pe cost CXSTOCURI vs MATRECTRANS
+#   Version: 17.5 DRAFT - CANCELLED leftover cleanup pe obiectele de anulare
 #   Launchpoint: Buton CXCANBC de pe Bon Consum (INVUSE)
 #   Anulare Bon Consum / Transfer CFR
 #   v13.6: fix postcheck pentru mai multe linii cu acelasi ITEMNUM
@@ -21,6 +21,12 @@
 #           (CXLADATA/CXREFMBOTO/CXREFIDTO NULL, fara copil CXREFMBO=CXFOLOSINTA)
 #         * daca exista sursa inchisa pe CXREFMBOTO/CXREFIDTO -> REOPEN
 #           (NULL pe CXLADATA/CXREFMBOTO/CXREFIDTO), apoi DELETE dest
+#   v17.5 CANCELLED (anulare incompleta din buton Maximo):
+#     - permite STATUS=CANCELLED daca mai exista leftovers pe INVUSEID
+#     - obiecte verificate/curatate: MATUSETRANS, MATRECTRANS, CXSTOCURI,
+#       ASSETTRANS, CXFOLOSINTA (dest + REOPEN sursa)
+#     - FARA INVBALANCES / INVLIFOFIFOCOST / ASSET.LOCATION (CHECK manual)
+#     - dupa COMPLETE/SHIPPED: postcheck leftovers == 0 inainte de commit
 #
 ###############################################
 from psdi.server import MXServer
@@ -39,18 +45,92 @@ service.log_info( '*** INVUSENUM = %s, INVUSEID = %s, STATUS = %s, USETYPE = %s 
 # 1. Conditii de rulare:
 #    - status = COMPLETE
 #    - sau status = SHIPPED si USETYPE = TRANSFER
-#    - exista cel putin o linie in INVUSELINE
+#    - sau status = CANCELLED (cleanup leftovers dupa anulare incompleta)
+#    - COMPLETE/SHIPPED: exista cel putin o linie in INVUSELINE
+#    - CANCELLED: liniile pot lipsi (butonul Maximo le-a sters uneori)
 linesSet = invuse_mbo.getMboSet("INVUSELINE"); conditii_ok = True
-if status not in ("COMPLETE", "SHIPPED"): service.log_info('*** Status nu este COMPLETE sau SHIPPED, nu se ruleaza scriptul ***'); conditii_ok = False
+if status not in ("COMPLETE", "SHIPPED", "CANCELLED"): service.log_info('*** Status nu este COMPLETE/SHIPPED/CANCELLED, nu se ruleaza scriptul ***'); conditii_ok = False
 if status == "SHIPPED" and usetype != "TRANSFER": service.log_info('*** Status SHIPPED permis doar pentru USETYPE=TRANSFER ***'); service.error("CXANULARE", "NECESITASUPORT", [invusenum, "Bonul SHIPPED cu tipul %s necesita verificare de suport." % usetype])
 if status == "SHIPPED": service.error("CXANULARE", "NECESITASUPORT", [invusenum, "Provenienta FIFO a transferului SHIPPED nu este inca validata pentru anulare automata."])
-if linesSet is None or linesSet.isEmpty():
+if status in ("COMPLETE", "SHIPPED") and (linesSet is None or linesSet.isEmpty()):
     service.log_info('*** Nu exista linii INVUSELINE, nu se ruleaza scriptul ***'); conditii_ok = False
-# daca nu sunt indeplinite conditiile -> afisam mesaj si oprim
+# daca nu sunt indeplinite conditiile -> mesaj clar (evita CXANULARE/CONDITII -> ~null~)
 if not conditii_ok:
-    raise MXApplicationException("CXANULARE", "CONDITII")
+    service.error("CXANULARE", "NECESITASUPORT", [invusenum, "Bonul nu poate fi anulat automat: statusul trebuie sa fie COMPLETE, SHIPPED sau CANCELLED (cu resturi)."])
 # 2. Obtinem conexiune DB (pe obiectul INVUSE)
 currentSet = mxserver.getMboSet("INVUSE", userInfo); currentMbo = currentSet.getMbo(0); con = currentMbo.getMboServer().getDBConnection(userInfo.getConnectionKey()); schema = currentMbo.getMboServer().getSchemaOwner().upper(); s = con.createStatement()
+def _sql_count(sql):
+    rs = s.executeQuery(sql); rs.next(); n = rs.getInt(1); rs.close(); return n
+def _sql_ids(sql):
+    rs = s.executeQuery(sql); ids = []
+    while rs.next(): ids.append(rs.getLong(1))
+    rs.close(); return ids
+def scan_invuse_leftovers(target_invuseid):
+    """Resturi pe obiectele pe care le atingem la anulare COMPLETE/SHIPPED (rapoarte)."""
+    matuse_ids = _sql_ids("SELECT MATUSETRANSID FROM MATUSETRANS WHERE INVUSEID=%s ORDER BY MATUSETRANSID" % str(target_invuseid))
+    matrec_ids = _sql_ids("SELECT MATRECTRANSID FROM MATRECTRANS WHERE INVUSEID=%s ORDER BY MATRECTRANSID" % str(target_invuseid))
+    cx_matuse = 0; cx_matrec = 0; assettrans_n = 0; cxfol_dest_n = 0; cxfol_reopen_ids = []
+    if len(matuse_ids) > 0:
+        csv = ",".join([str(x) for x in matuse_ids])
+        cx_matuse = _sql_count("SELECT COUNT(*) FROM CXSTOCURI WHERE CXREFMBO='MATUSETRANS' AND CXREFID IN (%s)" % csv)
+    if len(matrec_ids) > 0:
+        csv = ",".join([str(x) for x in matrec_ids])
+        cx_matrec = _sql_count("SELECT COUNT(*) FROM CXSTOCURI WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)" % csv)
+        assettrans_n = _sql_count("SELECT COUNT(*) FROM ASSETTRANS WHERE MATRECTRANSID IN (%s)" % csv)
+        cxfol_dest_n = _sql_count("SELECT COUNT(*) FROM CXFOLOSINTA WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)" % csv)
+        # surse inchise de aceste transferuri (REOPEN la cleanup)
+        cxfol_reopen_ids = _sql_ids( "SELECT CXFOLOSINTAID FROM CXFOLOSINTA WHERE (" " (CXREFMBOTO='MATRECTRANS' AND CXREFIDTO IN (%s)) OR " " (CXREFMBOTO='CXFOLOSINTA' AND CXREFIDTO IN (" "SELECT CXFOLOSINTAID FROM CXFOLOSINTA WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)))" ") ORDER BY CXFOLOSINTAID" % (csv, csv) )
+    total = len(matuse_ids) + len(matrec_ids) + cx_matuse + cx_matrec + assettrans_n + cxfol_dest_n
+    return { "matuse_ids": matuse_ids, "matrec_ids": matrec_ids, "cx_matuse": cx_matuse, "cx_matrec": cx_matrec, "assettrans_n": assettrans_n, "cxfol_dest_n": cxfol_dest_n, "cxfol_reopen_ids": cxfol_reopen_ids, "total": total }
+def format_leftover_summary(info):
+    return ( "MATUSETRANS=%s MATRECTRANS=%s CXSTOCURI(MATUSE)=%s CXSTOCURI(MATREC)=%s " "ASSETTRANS=%s CXFOLOSINTA(dest)=%s CXFOLOSINTA(reopen)=%s" % ( str(len(info["matuse_ids"])), str(len(info["matrec_ids"])), str(info["cx_matuse"]), str(info["cx_matrec"]), str(info["assettrans_n"]), str(info["cxfol_dest_n"]), str(len(info["cxfol_reopen_ids"])) ) )
+def cleanup_cancelled_leftovers(info):
+    """Curata resturile de raport/istoric pe INVUSEID. Fara stoc/FIFO/ASSET.LOCATION."""
+    matrec_ids = info["matrec_ids"]; matuse_ids = info["matuse_ids"]; reopen_ids = info["cxfol_reopen_ids"]
+    if len(reopen_ids) > 0:
+        reopen_csv = ",".join([str(x) for x in reopen_ids])
+        reopen_sql = ( "UPDATE CXFOLOSINTA SET CXLADATA=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL " "WHERE CXFOLOSINTAID IN (%s) AND (CXREFMBOTO='MATRECTRANS' OR CXREFMBOTO='CXFOLOSINTA')" % reopen_csv )
+        service.log_info('*** V17.5 LEFTOVER CXFOLOSINTA REOPEN *** ' + reopen_sql)
+        if s.executeUpdate(reopen_sql) != len(reopen_ids):
+            raise Exception("V17.5: CXFOLOSINTA REOPEN nu a modificat toate randurile sursa (%s)" % str(len(reopen_ids)))
+    if len(matrec_ids) > 0:
+        matrec_csv = ",".join([str(x) for x in matrec_ids])
+        if info["cxfol_dest_n"] > 0:
+            cxfol_del = ( "DELETE FROM CXFOLOSINTA WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)" % matrec_csv )
+            service.log_info('*** V17.5 LEFTOVER CXFOLOSINTA DEST DELETE *** ' + cxfol_del)
+            deleted_fol = s.executeUpdate(cxfol_del)
+            if deleted_fol != info["cxfol_dest_n"]:
+                raise Exception("V17.5: CXFOLOSINTA DELETE a sters %s, asteptat %s" % (str(deleted_fol), str(info["cxfol_dest_n"])))
+        if info["assettrans_n"] > 0:
+            at_del = "DELETE FROM ASSETTRANS WHERE MATRECTRANSID IN (%s)" % matrec_csv
+            service.log_info('*** V17.5 LEFTOVER ASSETTRANS DELETE *** ' + at_del)
+            deleted_at = s.executeUpdate(at_del)
+            if deleted_at != info["assettrans_n"]:
+                raise Exception("V17.5: ASSETTRANS DELETE a sters %s, asteptat %s" % (str(deleted_at), str(info["assettrans_n"])))
+        if info["cx_matrec"] > 0:
+            cx_del = "DELETE FROM CXSTOCURI WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)" % matrec_csv
+            service.log_info('*** V17.5 LEFTOVER CXSTOCURI(MATREC) DELETE *** ' + cx_del)
+            deleted_cx = s.executeUpdate(cx_del)
+            if deleted_cx != info["cx_matrec"]:
+                raise Exception("V17.5: CXSTOCURI(MATREC) DELETE a sters %s, asteptat %s" % (str(deleted_cx), str(info["cx_matrec"])))
+        matrec_del = "DELETE FROM MATRECTRANS WHERE MATRECTRANSID IN (%s)" % matrec_csv
+        service.log_info('*** V17.5 LEFTOVER MATRECTRANS DELETE *** ' + matrec_del)
+        deleted_matrec = s.executeUpdate(matrec_del)
+        if deleted_matrec != len(matrec_ids):
+            raise Exception("V17.5: MATRECTRANS DELETE a sters %s, asteptat %s" % (str(deleted_matrec), str(len(matrec_ids))))
+    if len(matuse_ids) > 0:
+        matuse_csv = ",".join([str(x) for x in matuse_ids])
+        if info["cx_matuse"] > 0:
+            cx_del = "DELETE FROM CXSTOCURI WHERE CXREFMBO='MATUSETRANS' AND CXREFID IN (%s)" % matuse_csv
+            service.log_info('*** V17.5 LEFTOVER CXSTOCURI(MATUSE) DELETE *** ' + cx_del)
+            deleted_cx = s.executeUpdate(cx_del)
+            if deleted_cx != info["cx_matuse"]:
+                raise Exception("V17.5: CXSTOCURI(MATUSE) DELETE a sters %s, asteptat %s" % (str(deleted_cx), str(info["cx_matuse"])))
+        matuse_del = "DELETE FROM MATUSETRANS WHERE MATUSETRANSID IN (%s)" % matuse_csv
+        service.log_info('*** V17.5 LEFTOVER MATUSETRANS DELETE *** ' + matuse_del)
+        deleted_matuse = s.executeUpdate(matuse_del)
+        if deleted_matuse != len(matuse_ids):
+            raise Exception("V17.5: MATUSETRANS DELETE a sters %s, asteptat %s" % (str(deleted_matuse), str(len(matuse_ids))))
 def build_cxcurbal_rebase_plan(partitions, target_ids):
     """Calculeaza doar efectul bonului, dupa cheia/ordinea CXSTOCURIUPDATECURBAL."""
     plan = []; found_target_ids = set()
@@ -97,7 +177,24 @@ try:
     service.log_info('*** CXCANBC - START DB OPERATIONS ***')
     if con.getAutoCommit(): raise Exception("CXCANBC necesita tranzactie DB cu AutoCommit dezactivat pentru rollback complet")
     phase = "preflight"
-    if usetype == "TRANSFER":
+    # ------------------------------------------------------------------
+    # v17.5 - CANCELLED: doar cleanup leftovers (anulare incompleta).
+    # Nu reintram in ramurile COMPLETE/SHIPPED: stocul/FIFO pot fi deja
+    # atinse de butonul Maximo; curatam doar istoricul de raport pe INVUSEID.
+    # ------------------------------------------------------------------
+    if status == "CANCELLED":
+        leftover_info = scan_invuse_leftovers(invuseid)
+        service.log_info('*** V17.5 CANCELLED leftover scan: %s ***' % format_leftover_summary(leftover_info))
+        if leftover_info["total"] == 0:
+            service.error("CXANULARE", "NECESITASUPORT", [invusenum, "Bonul e deja CANCELLED si nu mai are resturi pe MATUSETRANS/MATRECTRANS/CXSTOCURI/ASSETTRANS/CXFOLOSINTA (legate de INVUSEID). Daca apar in rapoarte CXFOLOSINTA fara MATRECTRANS, necesita verificare manuala."])
+        phase = "execution"
+        cleanup_cancelled_leftovers(leftover_info)
+        post_leftover = scan_invuse_leftovers(invuseid)
+        if post_leftover["total"] != 0:
+            raise Exception("V17.5 POSTCHECK leftovers ramase: %s" % format_leftover_summary(post_leftover))
+        service.log_info('*** V17.5 CANCELLED leftover cleanup OK - Bon: %s ***' % invusenum)
+        service.log_info('*** V17.5 CHECK MANUAL: INVBALANCES / INVLIFOFIFOCOST / ASSET.LOCATION ***')
+    elif usetype == "TRANSFER":
         # Nu trimitem un bon cu tranzactii de consum in ramura de transfer.
         # Exemplele MIXED din TEST arata ca tipul din antet nu e suficient;
         # aici validam explicit ca ramura aleasa contine doar transferuri.
@@ -823,6 +920,12 @@ try:
         invuseUpdate = ( "UPDATE INVUSE SET STATUS='CANCELLED', STATUSDATE=CURRENT TIMESTAMP " "WHERE INVUSEID=%s" % str(invuseid) ); service.log_info('*** V16 INVUSE UPDATE SHIPPED -> CANCELLED *** ' + invuseUpdate)
         if s.executeUpdate(invuseUpdate) != 1: raise Exception( "CXCANBC v16: INVUSE UPDATE nu a modificat exact 1 rand pentru INVUSEID=%s" % str(invuseid) )
         service.log_info('*** CXCANBC v16 - SHIPPED TRANSFER finished OK ***')
+    # v17.5: dupa COMPLETE/SHIPPED, leftovers pe INVUSEID trebuie sa fie 0
+    if status in ("COMPLETE", "SHIPPED"):
+        post_leftover = scan_invuse_leftovers(invuseid)
+        service.log_info('*** V17.5 POSTCHECK leftovers: %s ***' % format_leftover_summary(post_leftover))
+        if post_leftover["total"] != 0:
+            raise Exception("V17.5 POSTCHECK leftovers dupa anulare: %s" % format_leftover_summary(post_leftover))
     con.commit(); committed = True; service.log_info('*** CXCANBC - INVUSE finished OK - Bon: %s ***' % invusenum)
 except Exception, e:
     service.log_info('*** ERROR in CXCANBC - INVUSE: %s ***' % str(e)); rollback_ok = False
