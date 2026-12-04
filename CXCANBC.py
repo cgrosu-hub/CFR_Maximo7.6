@@ -2,7 +2,7 @@
 #
 #   CXCANBC script - INVUSE
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5.4 - CXFOLOSINTA doar UPDATE (fara DELETE)
+#   Version: 17.5.5 - COMPLETE/ISSUE anulare (fara INVBALANCES)
 #   Launchpoint: Buton CXCANBC de pe Bon Consum (INVUSE)
 #   Anulare Bon Consum / Transfer CFR
 #   Library: CXCANBCEXT (fara launch point) via service.invokeScript
@@ -10,6 +10,7 @@
 #   v17.5.2: sterge INVUSELINESPLIT pe COMPLETE/SHIPPED/CANCELLED leftovers
 #   v17.5.3: splituri gasite prin MATUSETRANS/MATRECTRANS.INVUSELINESPLITID
 #   v17.5.4: CXFOLOSINTA dest se inchide prin UPDATE, nu DELETE
+#   v17.5.5: COMPLETE/ISSUE: preflight MATUSETRANS + CXCURBAL; CURBAL/FIFO = Check FIFO
 #
 ###############################################
 from psdi.server import MXServer
@@ -202,11 +203,11 @@ try:
                         raise Exception("Exista mai multe FIFO-uri destinatie pentru MATRECTRANSID=%s" % str(matrectransid))
                     rsFifo.close()
                     if dest_fifo_qty != 1.0: raise Exception( "FIFO rotating destinatie trebuie sa aiba QUANTITY=1. MATRECTRANSID=%s QTY=%s" % (str(matrectransid), str(dest_fifo_qty)) )
-                    # v17.3: diferenta de cost FIFO vs MATRECTRANS NU blocheaza anularea —
+                    # v17.3: diferenta de cost FIFO vs MATRECTRANS NU blocheaza anularea -
                     # mutam doar LOCATION; CHECK FIFO manual dupa. Logam pentru audit.
                     if abs(dest_fifo_cost - transfer_unitcost) > 0.000001:
                         service.log_info( '*** V17.3 WARN FIFO cost diferit de MATRECTRANS (nu blocheaza): MATRECTRANSID=%s FIFO_COST=%s MAT_COST=%s ***' % (str(matrectransid), str(dest_fifo_cost), str(transfer_unitcost)) )
-                    # v17.2: nu mai validam provenienta origine FIFO — UPDATE muta doar LOCATION
+                    # v17.2: nu mai validam provenienta origine FIFO - UPDATE muta doar LOCATION
                     # pe FROMSTORELOC; CHECK FIFO manual dupa anulare.
                     # CXSTOCURI exact -1 sursa / +1 destinatie.
                     cxSql = ( "SELECT ITEMNUM, SITEID, LOCATION, CXREF, CXQTY, UNITCOST, COMMODITYGROUP, CXSTOCURIID FROM CXSTOCURI " "WHERE CXREFMBO='MATRECTRANS' AND CXREFID=%s ORDER BY CXSTOCURIID" % str(matrectransid) ); rsCx = s.executeQuery(cxSql); cx_rows = []
@@ -219,7 +220,7 @@ try:
                     rsCx.close(); source_cx_ok = False; dest_cx_ok = False
                     for (cx_item, cx_site, cx_location, cx_ref, cx_qty, cx_cost, cx_group, cx_id) in cx_rows:
                         # v17.4: cost CXSTOCURI pe destinatie poate diferi de MATRECTRANS
-                        # (ex. 19.5 sursa / 24.214 CASARE) — DELETE pe CXREFID tot e valid;
+                        # (ex. 19.5 sursa / 24.214 CASARE) - DELETE pe CXREFID tot e valid;
                         # diferenta de cost doar se logheaza, nu blocheaza.
                         if cx_item != itemnum or cx_site != siteid or cx_ref != "TRANSFER":
                             raise Exception( "CXSTOCURI nu corespunde articolului/site-ului/tipului pentru MATRECTRANSID=%s" % str(matrectransid) )
@@ -320,10 +321,10 @@ try:
                 required_dest_qty[pre_dest_key] += pre_qty
             for pre_dest_key, pre_total_qty in required_dest_qty.items():
                 if dest_initial_bal[pre_dest_key] < pre_total_qty: raise Exception( "CXCANBC v13.7: sold destinatie insuficient pentru anulare multi-line / qty>1. " "ITEMNUM=%s LOCATION=%s CURBAL=%s QTY_TOTAL=%s" % (pre_dest_key[0], pre_dest_key[1], str(dest_initial_bal[pre_dest_key]), str(pre_total_qty)) )
-            # v17: fara rebase CXCURBAL / fara UPDATE INVBALANCES — CHECK FIFO manual dupa.
+            # v17: fara rebase CXCURBAL / fara UPDATE INVBALANCES - CHECK FIFO manual dupa.
             service.log_info( '*** CXCANBC v17 - PRECHECK OK pentru %s linii, speta=%s, rotating ***' % (str(len(transfer_rows)), str(detected_case)) )
             # -----------------------------------------------------------------
-            # EXECUTIE v17.2 rotating=1 — cronologie:
+            # EXECUTIE v17.2 rotating=1 - cronologie:
             #   1) UPDATE ASSET.LOCATION -> FROMSTORELOC
             #   2) UPDATE INVLIFOFIFOCOST: LOCATION->FROMSTORELOC (fara provenienta,
             #      fara DELETE/INSERT FIFO)
@@ -392,55 +393,164 @@ try:
             if s.executeUpdate(invuseUpdate) != 1: raise Exception("INVUSE UPDATE nu a modificat exact 1 rand pentru INVUSEID=%s" % str(invuseid))
             service.log_info( '*** CXCANBC v17 - COMPLETE TRANSFER rotating finished OK, speta=%s ***' % str(detected_case) )
         else:
-            # Ramura v12 de mai jos nu clasifica tranzactiile reale. Pe TEST exista
-            # bonuri COMPLETE/MIXED cu MATUSETRANS ISSUE, iar USETYPE nu este un
-            # discriminator sigur pentru efectele de inversat. Nu o executam pana
-            # cand preflight-ul pe tranzactii si refacerea CXCURBAL sunt complete.
-            raise Exception( "CXCANBC v14 draft: COMPLETE/%s nu este inca validat pentru anulare; " "nu s-a modificat bonul %s" % (usetype, invusenum) )
-            # NON-TRANSFER COMPLETE: logica v12 ramane neschimbata.
-            # dictionar itemnum -> cantitate totala de stornat
-            qty_map = {}; line = linesSet.moveFirst()
+            # COMPLETE + ISSUE (consum). Fara INVBALANCES/FIFO aici - Check FIFO manual.
+            if usetype != "ISSUE":
+                raise Exception( "CXCANBC: COMPLETE/%s neacoperit; doar ISSUE (transfer: CXCANTRAN)." % usetype )
+            service.log_info('*** CXCANBC v17.5.5 - COMPLETE ISSUE PRECHECK ***')
+            if not fromstoreloc:
+                raise Exception("CXCANBC: FROMSTORELOC lipsa pe INVUSE ISSUE")
+            line_ids = []; line_qty = {}; line = linesSet.moveFirst()
             while line:
-                itemnum  = line.getString("ITEMNUM"); quantity = line.getDouble("QUANTITY"); rotasset = line.getString("ROTASSETNUM")
-                if itemnum not in qty_map: qty_map[itemnum] = 0.0
-                qty_map[itemnum] += quantity
-                # daca exista ROTASSETNUM -> actualizam ASSET.LOCATION inapoi in FROMSTORELOC
-                if rotasset: assetUpdate = ( "UPDATE ASSET " "SET LOCATION = '%s' " "WHERE ASSETNUM = '%s' AND SITEID = '%s'" % ( fromstoreloc.replace("'", "''"), rotasset.replace("'", "''"), siteid.replace("'", "''") ) ); service.log_info('*** ASSET UPDATE *** ' + assetUpdate); s.execute(assetUpdate)
+                lid = line.getLong("INVUSELINEID"); ltype = line.getString("USETYPE")
+                if lid <= 0 or lid in line_ids:
+                    raise Exception("CXCANBC: INVUSELINEID invalid/duplicat=%s" % str(lid))
+                if ltype != "ISSUE":
+                    raise Exception("CXCANBC: INVUSELINEID=%s are USETYPE=%s, asteptat ISSUE" % (str(lid), ltype))
+                if line.getString("FROMSTORELOC") and line.getString("FROMSTORELOC") != fromstoreloc:
+                    raise Exception("CXCANBC: INVUSELINEID=%s FROMSTORELOC diferit de antet" % str(lid))
+                qty = line.getDouble("QUANTITY")
+                if qty <= 0:
+                    raise Exception("CXCANBC: QUANTITY trebuie > 0 pe INVUSELINEID=%s" % str(lid))
+                line_ids.append(lid); line_qty[lid] = qty
                 line = linesSet.moveNext()
-            # 3.1 Actualizam stocul (INVBALANCES) si ISSUEYTD (INVENTORY) + LIFO/FIFO
-            for itemnum, qty in qty_map.items():
-                invbalUpdate = ( "UPDATE INVBALANCES " "SET CURBAL = CURBAL + %s " "WHERE ITEMNUM = '%s' AND LOCATION = '%s' AND SITEID = '%s'" % ( str(qty), itemnum.replace("'", "''"), fromstoreloc.replace("'", "''"), siteid.replace("'", "''") ) ); service.log_info('*** INVBALANCES UPDATE *** ' + invbalUpdate); s.execute(invbalUpdate)
-                inventoryUpdate = ( "UPDATE INVENTORY " "SET ISSUEYTD = ISSUEYTD - %s " "WHERE ITEMNUM = '%s' AND LOCATION = '%s' AND SITEID = '%s'" % ( str(qty), itemnum.replace("'", "''"), fromstoreloc.replace("'", "''"), siteid.replace("'", "''") ) ); service.log_info('*** INVENTORY UPDATE *** ' + inventoryUpdate); s.execute(inventoryUpdate)
-                # 3.2 Verificam daca exista tranz in INVLIFOFIFOCOST pentru item/location/org
-                checkSql = ( "SELECT 1 FROM INVLIFOFIFOCOST " "WHERE ITEMNUM = '%s' AND LOCATION = '%s' AND ORGID = '%s'" % ( itemnum.replace("'", "''"), fromstoreloc.replace("'", "''"), orgid.replace("'", "''") ) ); service.log_info('*** INVLIFOFIFOCOST CHECK *** ' + checkSql); rsCheck = s.executeQuery(checkSql); hasLayer = rsCheck.next(); rsCheck.close()
-                if not hasLayer:
-                    # 3.3 Nu exista nicio tranz -> incercam sa reconstruim din CXSTOCURI
-                    service.log_info('*** No INVLIFOFIFOCOST tranz, try rebuild from CXSTOCURI ***')
-                    cxSql = ( "SELECT C.ORGID, C.ITEMNUM, C.CXDOCUMENTDATE, C.UNITCOST, C.CXQTY, " "       C.SITEID, C.LOCATION " "FROM CXSTOCURI C " "WHERE C.CXREFMBO = 'MATUSETRANS' " "  AND C.CXREFID IN ( " "        SELECT M.MATUSETRANSID " "        FROM MATUSETRANS M " "        WHERE M.INVUSEID = %s " "          AND M.ITEMNUM = '%s' " "          AND M.STORELOC = '%s' )" % ( str(invuseid), itemnum.replace("'", "''"), fromstoreloc.replace("'", "''") ) )
-                    service.log_info('*** CXSTOCURI SELECT FOR REBUILD *** ' + cxSql); rsCx = s.executeQuery(cxSql)
-                    if rsCx.next():
-                        orgid_cx    = rsCx.getString(1); itemnum_cx  = rsCx.getString(2); costdate_cx = rsCx.getTimestamp(3); unitcost_cx = rsCx.getDouble(4); qty_cx      = rsCx.getDouble(5); siteid_cx   = rsCx.getString(6); location_cx = rsCx.getString(7); rsCx.close(); itemsetid_cx = "SET1"; costtype_cx  = "FIFO"; qty_layer    = abs(qty_cx)
-                        insertSql = ( "INSERT INTO INVLIFOFIFOCOST " "(ORGID, ITEMNUM, ITEMSETID, CONDITIONCODE, COSTTYPE, COSTDATE, " " UNITCOST, QUANTITY, REFOBJECT, CONDRATE, SITEID, LOCATION, " " REFOBJECTID, CONTENTUID, CXNRFISAVECHI, INVLIFOFIFOCOSTID) " "VALUES (" "'%s','%s','%s',NULL,'%s',TIMESTAMP('%s'),%s,%s,NULL,NULL,'%s','%s'," "NULL,HEX(GENERATE_UNIQUE()),NULL,NEXT VALUE FOR INVLIFOFIFOCOSTSEQ)" % ( orgid_cx.replace("'", "''"), itemnum_cx.replace("'", "''"), itemsetid_cx, costtype_cx, str(costdate_cx), str(unitcost_cx), str(qty_layer), siteid_cx.replace("'", "''"), location_cx.replace("'", "''") ) )
-                        service.log_info('*** INVLIFOFIFOCOST INSERT REBUILD *** ' + insertSql); s.execute(insertSql)
-                    else: rsCx.close(); service.log_info('*** No CXSTOCURI row found to rebuild INVLIFOFIFOCOST ***')
-                else:
-                    # 3.4 Exista deja tranz -> refacem cantitatea prin UPDATE pe tranz FIFO
-                    service.log_info('*** INVLIFOFIFOCOST tranz exists, updating quantities ***'); qty_to_restore = qty; fifoSelect = ( "SELECT INVLIFOFIFOCOSTID, QUANTITY " "FROM INVLIFOFIFOCOST " "WHERE ITEMNUM = '%s' AND LOCATION = '%s' " "ORDER BY COSTDATE ASC" % ( itemnum.replace("'", "''"), fromstoreloc.replace("'", "''") ) )
-                    service.log_info('*** INVLIFOFIFOCOST FIFO SELECT *** ' + fifoSelect); rs = s.executeQuery(fifoSelect); fifo_rows = []
-                    while rs.next(): lifocostid = rs.getLong(1); layer_qty  = rs.getDouble(2); fifo_rows.append((lifocostid, layer_qty))
-                    rs.close()
-                    for (lifocostid, layer_qty) in fifo_rows:
-                        if qty_to_restore <= 0: break
-                        inc = qty_to_restore; lifoUpdate = ( "UPDATE INVLIFOFIFOCOST " "SET QUANTITY = QUANTITY + %s " "WHERE INVLIFOFIFOCOSTID = %s" % (str(inc), str(lifocostid)) ); service.log_info('*** INVLIFOFIFOCOST UPDATE *** ' + lifoUpdate); s.execute(lifoUpdate); qty_to_restore = qty_to_restore - inc
-            # 3.5 Stergeri / update-uri COMPLETE (v17.5.3: sterge INVUSELINESPLIT; pastram INVUSELINE)
-            # Notă: ramura e inca dead-code (raise deasupra).
-            cxstocuriDelete = ( "DELETE FROM CXSTOCURI " "WHERE CXREFMBO = 'MATUSETRANS' " "AND CXREFID IN (" "    SELECT M.MATUSETRANSID " "    FROM MATUSETRANS M " "    WHERE M.INVUSEID = %s)" % str(invuseid) ); service.log_info('*** CXSTOCURI DELETE *** ' + cxstocuriDelete); s.execute(cxstocuriDelete)
-            # Spliturile inainte de MATUSETRANS (legatura e MATUSETRANS.INVUSELINESPLITID).
-            invuselinesplitDelete = ( "DELETE FROM INVUSELINESPLIT WHERE INVUSELINESPLITID IN (" "SELECT INVUSELINESPLITID FROM MATUSETRANS WHERE INVUSEID=%s AND INVUSELINESPLITID IS NOT NULL)" % str(invuseid) ); service.log_info('*** V17.5.3 INVUSELINESPLIT DELETE *** ' + invuselinesplitDelete); s.execute(invuselinesplitDelete)
-            matusetransDelete = ( "DELETE FROM MATUSETRANS " "WHERE INVUSEID = %s" % str(invuseid) ); service.log_info('*** MATUSETRANS DELETE *** ' + matusetransDelete); s.execute(matusetransDelete)
-            service.log_info('*** V17.5.3 KEEP INVUSELINE pe bon CANCELLED ***')
-            invusestatusInsert = ( "INSERT INTO INVUSESTATUS (INVUSESTATUSID, INVUSENUM, SITEID, ORGID, STATUS, CHANGEDATE, CHANGEBY) " "VALUES (NEXT VALUE FOR INVUSESTATUSSEQ, '%s', '%s', '%s', 'CANCELLED', CURRENT TIMESTAMP, '%s')" % (invusenum.replace("'", "''"), siteid.replace("'", "''"), orgid.replace("'", "''"), userInfo.getUserName().replace("'", "''")) ); service.log_info('*** V16 INVUSESTATUS CANCELLED INSERT *** ' + invusestatusInsert); s.execute(invusestatusInsert)
-            invuseUpdate = ( "UPDATE INVUSE " "SET STATUS = 'CANCELLED', STATUSDATE = CURRENT TIMESTAMP " "WHERE INVUSEID = %s" % str(invuseid) ); service.log_info('*** V16 INVUSE UPDATE -> CANCELLED *** ' + invuseUpdate); s.execute(invuseUpdate)
+            matrecCountSql = "SELECT COUNT(*) FROM MATRECTRANS WHERE INVUSEID=%s" % str(invuseid)
+            rsMatrec = s.executeQuery(matrecCountSql); rsMatrec.next(); matrec_n = rsMatrec.getInt(1); rsMatrec.close()
+            if matrec_n != 0:
+                raise Exception("CXCANBC: COMPLETE/ISSUE are %s MATRECTRANS; anulare blocata" % str(matrec_n))
+            matuseSql = ( "SELECT MATUSETRANSID, INVUSELINEID, ITEMNUM, STORELOC, SITEID, ORGID, ISSUETYPE, " "QUANTITY, UNITCOST, ROTASSETNUM, INVUSELINESPLITID " "FROM MATUSETRANS WHERE INVUSEID=%s ORDER BY MATUSETRANSID" % str(invuseid) )
+            service.log_info('*** COMPLETE ISSUE MATUSETRANS SELECT *** ' + matuseSql)
+            rsMu = s.executeQuery(matuseSql); matuse_rows = []; matuse_ids = []; split_ids = []; rot_assets = []
+            mu_qty_by_line = {}
+            while rsMu.next():
+                mid = rsMu.getLong(1); lid = rsMu.getLong(2); itemnum = rsMu.getString(3)
+                storeloc = rsMu.getString(4); mu_site = rsMu.getString(5); mu_org = rsMu.getString(6)
+                itype = rsMu.getString(7); mu_qty = rsMu.getDouble(8); unitcost = rsMu.getDouble(9)
+                rotasset = rsMu.getString(10); splitid = rsMu.getLong(11); split_null = rsMu.wasNull()
+                if mid in matuse_ids:
+                    raise Exception("CXCANBC: MATUSETRANSID duplicat=%s" % str(mid))
+                if lid not in line_qty:
+                    raise Exception("CXCANBC: MATUSETRANS %s pe INVUSELINEID=%s lipsa din bon" % (str(mid), str(lid)))
+                if itype != "ISSUE":
+                    raise Exception("CXCANBC: MATUSETRANS %s are ISSUETYPE=%s, asteptat ISSUE" % (str(mid), itype))
+                if mu_qty >= 0:
+                    raise Exception("CXCANBC: MATUSETRANS %s trebuie sa aiba QUANTITY negativa" % str(mid))
+                if storeloc != fromstoreloc or mu_site != siteid or (mu_org and mu_org != orgid):
+                    raise Exception("CXCANBC: MATUSETRANS %s nu e pe gestiunea/site-ul bonului" % str(mid))
+                if not itemnum:
+                    raise Exception("CXCANBC: MATUSETRANS %s fara ITEMNUM" % str(mid))
+                matuse_ids.append(mid); matuse_rows.append((mid, lid, itemnum, abs(mu_qty), unitcost, rotasset))
+                mu_qty_by_line[lid] = mu_qty_by_line.get(lid, 0.0) + abs(mu_qty)
+                if not split_null and splitid > 0 and splitid not in split_ids:
+                    split_ids.append(splitid)
+                if rotasset and rotasset not in rot_assets:
+                    rot_assets.append(rotasset)
+            rsMu.close()
+            if len(matuse_ids) == 0:
+                raise Exception("CXCANBC: COMPLETE/ISSUE fara MATUSETRANS pe INVUSEID=%s" % str(invuseid))
+            for lid, qty in line_qty.items():
+                got = mu_qty_by_line.get(lid, 0.0)
+                if abs(got - qty) > 0.000001:
+                    raise Exception( "CXCANBC: cantitate MATUSETRANS (%s) != INVUSELINE (%s) pe INVUSELINEID=%s" % (str(got), str(qty), str(lid)) )
+            mids_csv = ",".join([str(x) for x in matuse_ids])
+            validated_cx_partitions = set(); validated_cx_ids = set()
+            for mid, lid, itemnum, abs_qty, unitcost, rotasset in matuse_rows:
+                cxSql = ( "SELECT CXSTOCURIID, ITEMNUM, LOCATION, SITEID, COMMODITYGROUP, UNITCOST, CXREF, CXQTY " "FROM CXSTOCURI WHERE CXREFMBO='MATUSETRANS' AND CXREFID=%s ORDER BY CXSTOCURIID" % str(mid) )
+                rsCx = s.executeQuery(cxSql); cx_rows = []
+                while rsCx.next():
+                    cx_rows.append((rsCx.getLong(1), rsCx.getString(2), rsCx.getString(3), rsCx.getString(4), rsCx.getString(5), rsCx.getDouble(6), rsCx.getString(7), rsCx.getDouble(8)))
+                rsCx.close()
+                if len(cx_rows) != 1:
+                    raise Exception("CXCANBC: CXSTOCURI pentru MATUSETRANS %s: asteptat 1, gasite %s" % (str(mid), str(len(cx_rows))))
+                cx = cx_rows[0]
+                if cx[1] != itemnum or cx[2] != fromstoreloc or cx[3] != siteid:
+                    raise Exception("CXCANBC: CXSTOCURI %s nu corespunde MATUSETRANS %s" % (str(cx[0]), str(mid)))
+                if not cx[4] or cx[5] is None:
+                    raise Exception("CXCANBC: CXSTOCURI %s fara COMMODITYGROUP/UNITCOST" % str(cx[0]))
+                if abs(cx[5] - unitcost) > 0.000001:
+                    raise Exception("CXCANBC: pret CXSTOCURI != MATUSETRANS pentru %s" % str(mid))
+                if cx[6] != "ISSUE":
+                    raise Exception("CXCANBC: CXSTOCURI %s are CXREF=%s neacoperit" % (str(cx[0]), str(cx[6])))
+                if abs(abs(cx[7]) - abs_qty) > 0.000001:
+                    raise Exception("CXCANBC: CXQTY CXSTOCURI != MATUSETRANS pentru %s" % str(mid))
+                if cx[0] in validated_cx_ids:
+                    raise Exception("CXCANBC: CXSTOCURIID duplicat=%s" % str(cx[0]))
+                validated_cx_ids.add(cx[0])
+                validated_cx_partitions.add((cx[1], cx[2], cx[3], cx[4], str(cx[5])))
+            # CXFOLOSINTA pe consum: inchidem dest daca exista; redeschidem sursa.
+            validated_cxfolosinta_ids = []; validated_cxfolosinta_reopen_ids = []
+            folSql = ( "SELECT CXFOLOSINTAID FROM CXFOLOSINTA WHERE CXREFMBO='MATUSETRANS' AND CXREFID IN (%s) " "AND CXLADATA IS NULL AND CXREFMBOTO IS NULL AND CXREFIDTO IS NULL ORDER BY CXFOLOSINTAID" % mids_csv )
+            rsFol = s.executeQuery(folSql)
+            while rsFol.next():
+                validated_cxfolosinta_ids.append(rsFol.getLong(1))
+            rsFol.close()
+            if len(validated_cxfolosinta_ids) > 0:
+                fol_csv = ",".join([str(x) for x in validated_cxfolosinta_ids])
+                reopenSql = ( "SELECT CXFOLOSINTAID FROM CXFOLOSINTA WHERE (" " (CXREFMBOTO='MATUSETRANS' AND CXREFIDTO IN (%s)) OR " " (CXREFMBOTO='CXFOLOSINTA' AND CXREFIDTO IN (%s))" ") ORDER BY CXFOLOSINTAID" % (mids_csv, fol_csv) )
+                rsRe = s.executeQuery(reopenSql)
+                while rsRe.next():
+                    validated_cxfolosinta_reopen_ids.append(rsRe.getLong(1))
+                rsRe.close()
+            for rotasset in rot_assets:
+                assetSql = ( "SELECT LOCATION FROM ASSET WHERE ASSETNUM='%s' AND SITEID='%s' FETCH FIRST 1 ROW ONLY" % (rotasset.replace("'", "''"), siteid.replace("'", "''")) )
+                rsA = s.executeQuery(assetSql)
+                if not rsA.next():
+                    rsA.close()
+                    raise Exception("CXCANBC: ASSET %s lipseste in site %s" % (rotasset, siteid))
+                rsA.close()
+            # ASSETTRANS e legat de MATRECTRANS la transfer; pe ISSUE tipic nu exista.
+            assettrans_ids = []
+            cxcurbal_rebase_plan = _ext_build_cxcurbal(validated_cx_partitions, validated_cx_ids)
+            service.log_info('*** CXCANBC v17.5.5 COMPLETE ISSUE PRECHECK OK: MATUSE=%s CX=%s ***' % (str(len(matuse_ids)), str(len(validated_cx_ids))))
+            # EXECUTIE
+            phase = "execution"
+            _ext_apply_cxcurbal(cxcurbal_rebase_plan)
+            for rotasset in rot_assets:
+                assetUpdate = ( "UPDATE ASSET SET LOCATION='%s' WHERE ASSETNUM='%s' AND SITEID='%s' AND LOCATION<>'%s'" % ( fromstoreloc.replace("'", "''"), rotasset.replace("'", "''"), siteid.replace("'", "''"), fromstoreloc.replace("'", "''") ) )
+                service.log_info('*** V17.5.5 ASSET UPDATE (daca nu e deja in sursa) *** ' + assetUpdate)
+                s.executeUpdate(assetUpdate)
+            if len(validated_cxfolosinta_reopen_ids) > 0:
+                reopen_csv = ",".join([str(x) for x in validated_cxfolosinta_reopen_ids])
+                cxfolReopen = ( "UPDATE CXFOLOSINTA SET CXLADATA=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL " "WHERE CXFOLOSINTAID IN (%s) AND (CXREFMBOTO='MATUSETRANS' OR CXREFMBOTO='CXFOLOSINTA')" % reopen_csv )
+                service.log_info('*** V17.5.5 CXFOLOSINTA REOPEN *** ' + cxfolReopen)
+                if s.executeUpdate(cxfolReopen) != len(validated_cxfolosinta_reopen_ids):
+                    raise Exception("CXFOLOSINTA REOPEN nu a modificat toate randurile sursa")
+            if len(validated_cxfolosinta_ids) > 0:
+                fol_csv = ",".join([str(x) for x in validated_cxfolosinta_ids])
+                cxfolClose = ( "UPDATE CXFOLOSINTA SET CXLADATA=CURRENT TIMESTAMP, CXREFMBO=NULL, CXREFID=NULL, " "CXREFMBOTO=NULL, CXREFIDTO=NULL WHERE CXFOLOSINTAID IN (%s) AND CXREFMBO='MATUSETRANS' " "AND CXREFID IN (%s) AND CXLADATA IS NULL" % (fol_csv, mids_csv) )
+                service.log_info('*** V17.5.5 CXFOLOSINTA DEST CLOSE *** ' + cxfolClose)
+                if s.executeUpdate(cxfolClose) != len(validated_cxfolosinta_ids):
+                    raise Exception("CXFOLOSINTA CLOSE nu a actualizat toate randurile dest")
+            if len(assettrans_ids) > 0:
+                at_csv = ",".join([str(x) for x in assettrans_ids])
+                atDel = "DELETE FROM ASSETTRANS WHERE ASSETTRANSID IN (%s)" % at_csv
+                service.log_info('*** V17.5.5 ASSETTRANS DELETE *** ' + atDel)
+                if s.executeUpdate(atDel) != len(assettrans_ids):
+                    raise Exception("ASSETTRANS DELETE nu a sters toate randurile")
+            cx_ids_csv = ",".join([str(x) for x in sorted(validated_cx_ids)])
+            cxDel = "DELETE FROM CXSTOCURI WHERE CXSTOCURIID IN (%s)" % cx_ids_csv
+            service.log_info('*** V17.5.5 CXSTOCURI DELETE *** ' + cxDel)
+            if s.executeUpdate(cxDel) != len(validated_cx_ids):
+                raise Exception("CXSTOCURI DELETE nu a sters toate randurile validate")
+            if len(split_ids) > 0:
+                split_csv = ",".join([str(x) for x in split_ids])
+                splitDel = "DELETE FROM INVUSELINESPLIT WHERE INVUSELINESPLITID IN (%s)" % split_csv
+                service.log_info('*** V17.5.5 INVUSELINESPLIT DELETE *** ' + splitDel)
+                if s.executeUpdate(splitDel) != len(split_ids):
+                    raise Exception("INVUSELINESPLIT DELETE nu a sters toate spliturile validate")
+            muDel = "DELETE FROM MATUSETRANS WHERE MATUSETRANSID IN (%s)" % mids_csv
+            service.log_info('*** V17.5.5 MATUSETRANS DELETE *** ' + muDel)
+            if s.executeUpdate(muDel) != len(matuse_ids):
+                raise Exception("MATUSETRANS DELETE a sters alt numar de randuri")
+            service.log_info('*** V17.5.5 KEEP INVUSELINE (count=%s); CURBAL/FIFO = Check FIFO manual ***' % str(len(line_ids)))
+            invusestatusInsert = ( "INSERT INTO INVUSESTATUS (INVUSESTATUSID, INVUSENUM, SITEID, ORGID, STATUS, CHANGEDATE, CHANGEBY) " "VALUES (NEXT VALUE FOR INVUSESTATUSSEQ, '%s', '%s', '%s', 'CANCELLED', CURRENT TIMESTAMP, '%s')" % (invusenum.replace("'", "''"), siteid.replace("'", "''"), orgid.replace("'", "''"), userInfo.getUserName().replace("'", "''")) )
+            service.log_info('*** V17.5.5 INVUSESTATUS CANCELLED INSERT *** ' + invusestatusInsert)
+            if s.executeUpdate(invusestatusInsert) != 1:
+                raise Exception("INVUSESTATUS INSERT CANCELLED a esuat pentru INVUSENUM=%s" % invusenum)
+            invuseUpdate = ( "UPDATE INVUSE SET STATUS='CANCELLED', STATUSDATE=CURRENT TIMESTAMP " "WHERE INVUSEID=%s AND STATUS='COMPLETE'" % str(invuseid) )
+            service.log_info('*** V17.5.5 INVUSE COMPLETE ISSUE -> CANCELLED *** ' + invuseUpdate)
+            if s.executeUpdate(invuseUpdate) != 1:
+                raise Exception("INVUSE UPDATE nu a modificat exact 1 rand pentru INVUSEID=%s" % str(invuseid))
+            service.log_info('*** CXCANBC v17.5.5 COMPLETE ISSUE finished OK ***')
     # 4. Anulare Transfer - status SHIPPED
     elif status == "SHIPPED" and usetype == "TRANSFER":
         service.log_info('*** CXCANBC v13.9.1 - SHIPPED TRANSFER ***')

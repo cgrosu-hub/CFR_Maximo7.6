@@ -2,12 +2,13 @@
 # AUTOSCRIPT:            CXCANTRAN
 # DESCRIPTION:          Anulare transfer INVUSE.USETYPE=TRANSFER.
 #                       SHIPPED sau COMPLETE, cu sau fara receptie (NONE/COMPLETE).
+#                       Cu expediere (SHIP*) sau transfer intern (doar TRANSFER).
 #                       Orice tip de locatie, orice site, rotativ sau nu.
 #                       FIFO destinatie: UPDATE LOCATION spre sursa (nu DELETE).
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.17 - permite INVUSE.STATUS=COMPLETE pe langa SHIPPED
+# VERSION:              3.0.18 - transfer fara expediere (doar MATRECTRANS TRANSFER)
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -32,7 +33,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.17"
+VERSION = "3.0.18"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -296,18 +297,31 @@ def collect(db, ctx, lock=False, scope=None):
         transfers = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPTRANSFER"]
         receipts_rows = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRECEIPT"]
         return_rows = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRETURN"]
-        holding_rows = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "TRANSFER"]
-        require(transfers and len(transfers) + len(receipts_rows) + len(return_rows) + len(holding_rows) == len(data["mtr"]),
-                "Exista alt tip decat SHIPTRANSFER/SHIPRECEIPT/SHIPRETURN/TRANSFER sau nu exista expediere.")
-        require(all(ident(r, "INVUSEID") == ctx["id"] for r in transfers + receipts_rows),
+        transfer_rows = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "TRANSFER"]
+        # Fara expediere: doar ISSUETYPE=TRANSFER (transfer intern COMPLETE).
+        direct = (not transfers and not receipts_rows and not return_rows and bool(transfer_rows))
+        holding_rows = [] if direct else transfer_rows
+        require(len(transfers) + len(receipts_rows) + len(return_rows) + len(transfer_rows) == len(data["mtr"]),
+                "Exista tip MATRECTRANS neacoperit (doar SHIPTRANSFER/SHIPRECEIPT/SHIPRETURN/TRANSFER).")
+        require(transfers or direct,
+                "Nu exista expediere SHIPTRANSFER si nici transfer intern TRANSFER.")
+        require(all(ident(r, "INVUSEID") == ctx["id"] for r in transfers + receipts_rows + (transfer_rows if direct else [])),
                 "Exista o miscare MATRECTRANS a altui bon.")
         require(all(blank(r.get("INVUSEID")) or ident(r, "INVUSEID") == ctx["id"] for r in holding_rows),
                 "TRANSFER holding apartine altui bon.")
-        require(all(text(r.get("FROMSITEID")) == ctx["site"] for r in transfers + receipts_rows + return_rows),
-                "FROMSITEID difera de site-ul bonului.")
-        if text(h["RECEIPTS"]) == "NONE":
+        if not direct:
+            require(all(text(r.get("FROMSITEID")) == ctx["site"] for r in transfers + receipts_rows + return_rows),
+                    "FROMSITEID difera de site-ul bonului.")
+        else:
+            require(all(text(r.get("FROMSITEID")) == ctx["site"] or blank(r.get("FROMSITEID")) for r in transfer_rows),
+                    "FROMSITEID difera de site-ul bonului pe TRANSFER intern.")
+        scope["direct"] = direct
+        if direct:
+            require(not data["shipments"] and not data["shiplines"],
+                    "Transfer intern nu trebuie sa aiba SHIPMENT/SHIPMENTLINE.")
+        elif text(h["RECEIPTS"]) == "NONE":
             require(not receipts_rows and not return_rows and not holding_rows,
-                    "RECEIPTS=NONE dar exista SHIPRECEIPT, SHIPRETURN sau TRANSFER.")
+                    "RECEIPTS=NONE dar exista SHIPRECEIPT, SHIPRETURN sau TRANSFER holding.")
         else:
             require(len(receipts_rows) == len(transfers),
                     "RECEIPTS=COMPLETE dar SHIPRECEIPT (%s) difera de SHIPTRANSFER (%s)."
@@ -395,7 +409,11 @@ def collect(db, ctx, lock=False, scope=None):
     data["transfers"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPTRANSFER"]
     data["receipts"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRECEIPT"]
     data["returns"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRETURN"]
-    data["holding"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "TRANSFER"]
+    transfer_all = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "TRANSFER"]
+    data["direct"] = bool(scope.get("direct")) or (
+        not data["transfers"] and not data["receipts"] and not data["returns"] and bool(transfer_all))
+    data["direct_moves"] = transfer_all if data["direct"] else []
+    data["holding"] = [] if data["direct"] else transfer_all
     rot_names = sorted(set(text(r.get("ROTASSETNUM")) for r in data["mtr"] if not blank(r.get("ROTASSETNUM"))))
     rot_sites = sorted(set([ctx["site"]] + [text(r.get("SITEID")) or ctx["site"] for r in data["mtr"]] +
                            [text(r.get("TOSITEID")) or ctx["site"] for r in data["lines"]]))
@@ -447,7 +465,8 @@ def match_splits(data):
     # Splitul multi-pret poate exista doar in CXSTOCURI. INVUSELINESPLIT pe MTR
     # e doar ancora de linie; pretul nu trebuie sa coincida.
     splits = rowmap(data["splits"], "INVUSELINESPLITID")
-    moves = rowmap(data["transfers"], "MATRECTRANSID")
+    move_rows = data["direct_moves"] if data.get("direct") else data["transfers"]
+    moves = rowmap(move_rows, "MATRECTRANSID")
     if not splits:
         return {}
     result, used = {}, set()
@@ -475,6 +494,11 @@ def match_splits(data):
 
 def match_shipments(data, split_map):
     # O INVUSELINE poate avea mai multe SHIPMENTLINE (ex. qty pe bucata/rotativ).
+    # Transfer intern (fara expediere): niciun SHIPMENT.
+    if data.get("direct"):
+        require(not data["shipments"] and not data["shiplines"],
+                "Transfer intern nu trebuie sa aiba expediere.")
+        return {}
     shipments = rowmap(data["shipments"], "SHIPMENTID")
     require(bool(shipments), "Expedierea lipseste.")
     groups = {}
@@ -858,6 +882,60 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
         return
 
 
+def plan_direct_transfers(data, plan, moves, lines, source, site):
+    # Transfer intern COMPLETE fara SHIPMENT: un MATRECTRANS TRANSFER pe linie/rotativ.
+    # CURBAL nu se atinge; FIFO se muta in sursa daca inca indica MTR-ul bonului.
+    for mid, move in moves.items():
+        lid = ident(move, "INVUSELINEID")
+        require(lid in lines, "TRANSFER %s pe linie inexistenta." % mid)
+        line = lines[lid]
+        to_site = text(line.get("TOSITEID")) or site
+        to_loc = text(line["TOSTORELOC"])
+        require(text(move["ITEMNUM"]) == text(line["ITEMNUM"]) and equal(move["QUANTITY"], line["QUANTITY"]) and
+                text(move["FROMSTORELOC"]) == source and text(move["TOSTORELOC"]) == to_loc and
+                text(move.get("FROMSITEID") or site) == site and
+                text(move.get("SITEID") or to_site) in (site, to_site),
+                "TRANSFER %s nu corespunde rutei liniei %s." % (mid, lid))
+        journal = [r for r in data["journal"] if ident(r, "CXREFID") == mid]
+        require(len(journal) >= 1 and all(
+            text(r.get("CXREF")) in ("TRANSFER", "MATRECTRANS") for r in journal),
+                "Jurnal CXSTOCURI lipsa/neconform pentru TRANSFER %s." % mid)
+        rot = text(move.get("ROTASSETNUM")) or text(line.get("ROTASSETNUM"))
+        layers = [r for r in data["fifo"] if text(r.get("REFOBJECT")) == "MATRECTRANS" and not blank(r.get("REFOBJECTID")) and
+                  ident(r, "REFOBJECTID") == mid]
+        origin_id = None
+        if layers:
+            require(equal(total(layers, "QUANTITY"), move["QUANTITY"]),
+                    "FIFO incomplet pentru TRANSFER %s." % mid)
+            places = set((text(r["SITEID"]), text(r["LOCATION"])) for r in layers)
+            require(len(places) == 1, "FIFO fragmentat pentru TRANSFER %s." % mid)
+            from_site, from_loc = list(places)[0]
+            if not (from_site == site and from_loc == source):
+                require(from_loc == to_loc and from_site == to_site,
+                        "FIFO pentru TRANSFER %s nu e in destinatie/sursa." % mid)
+            if rot:
+                require(equal(move["QUANTITY"], "1") and len(layers) == 1,
+                        "Rotativul %s nu are un singur FIFO qty=1." % rot)
+                origin_id = rotating_origin(data, rot, text(move["ITEMNUM"]), source, site, move["UNITCOST"])
+            for layer in layers:
+                plan["fifo_moves"].append(dict(ID=ident(layer, "INVLIFOFIFOCOSTID"), ROWSTAMP=layer["ROWSTAMP"],
+                                                LOCATION=source, SITEID=site, FROM_LOCATION=from_loc, FROM_SITE=from_site,
+                                                REFOBJECTID=origin_id))
+        elif rot:
+            at_source = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and
+                         text(a["SITEID"]) == site and text(a["LOCATION"]) == source]
+            require(at_source, "FIFO lipsa pentru TRANSFER %s iar activul %s nu e in sursa." % (mid, rot))
+        if rot:
+            at_source = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and
+                         text(a["SITEID"]) == site and text(a["LOCATION"]) == source]
+            if not at_source:
+                hits = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and text(a["SITEID"]) == to_site]
+                require(len(hits) == 1 and text(hits[0]["LOCATION"]) == to_loc,
+                        "Activul %s nu este in destinatia %s." % (rot, to_loc))
+                plan["assets"].append(dict(ASSETNUM=rot, FROM_SITE=to_site, FROM_LOCATION=to_loc,
+                                            SITEID=site, LOCATION=source))
+
+
 def plan_full_return(data, plan, moves, lines, source, site):
     # Returul integral a readus deja cantitatea. Nu mai miscam soldul sau FIFO.
     receipts = rowmap(data["receipts"], "MATRECTRANSID")
@@ -970,7 +1048,9 @@ def validate(data, ctx):
     h, scope = data["header"], data["scope"]
     header_scope(h, ctx)
     lines = rowmap(data["lines"], "INVUSELINEID")
-    moves = rowmap(data["transfers"], "MATRECTRANSID")
+    direct = bool(data.get("direct"))
+    move_rows = data["direct_moves"] if direct else data["transfers"]
+    moves = rowmap(move_rows, "MATRECTRANSID")
     require(bool(lines) and bool(moves), "Document fara linii/miscari.")
     for key in ("matuse", "reservations", "workflow", "line_links"):
         require(not data[key], "Anulare blocata: dependente in " + key + ".")
@@ -984,6 +1064,7 @@ def validate(data, ctx):
     line_sites = set(text(r.get("TOSITEID")) or site for r in data["lines"])
     line_sites.update(text(r.get("SITEID")) for r in data["receipts"] if not blank(r.get("SITEID")))
     for sl in data["shipments"]:
+        require(not direct, "Transfer intern nu trebuie sa aiba expediere.")
         require(text(sl["INVUSENUM"]) == ctx["bon"] and text(sl["FROMSITEID"]) == site and
                 text(sl["SITEID"]) in line_sites | set([site]) and text(sl["ORGID"]) == org and
                 text(sl["STATUS"]) in ("NEW", "COMP", "COMPLETE"),
@@ -996,7 +1077,10 @@ def validate(data, ctx):
                 "Ruta/tip/cantitate neacoperita pe linia %s." % lid)
         require(all(blank(line.get(k)) for k in ("REQUESTNUM", "FROMBIN", "FROMLOT", "FROMCONDITIONCODE")),
                 "Linia %s are rezervare sau bin/lot/condition neacoperit." % lid)
-        if received and data["returns"]:
+        if direct:
+            # Transfer intern COMPLETE: RECEIVEDQTY poate lipsi (fara SHIPRECEIPT).
+            pass
+        elif received and data["returns"]:
             require(equal(line.get("RECEIVEDQTY") or "0", line["QUANTITY"]) and
                     (blank(line.get("RETURNEDQTY")) or equal(line["RETURNEDQTY"], "0") or equal(line["RETURNEDQTY"], line["QUANTITY"])),
                     "Linia %s nu este integral receptionata sau returul nu este integral." % lid)
@@ -1008,7 +1092,7 @@ def validate(data, ctx):
             require(all(blank(line.get(k)) or equal(line[k], "0") for k in ("RECEIVEDQTY", "RETURNEDQTY")),
                     "Linia %s are receptii/retururi." % lid)
         selected = [r for r in moves.values() if ident(r, "INVUSELINEID") == lid]
-        require(selected and equal(total(selected, "QUANTITY"), line["QUANTITY"]), "Cantitate linie/expedieri diferita: %s." % lid)
+        require(selected and equal(total(selected, "QUANTITY"), line["QUANTITY"]), "Cantitate linie/miscari diferita: %s." % lid)
     scale_rows = data["columns"]
     require(len(scale_rows) == 1, "Metadatele scalei LINECOST lipsesc sau sunt ambigue.")
     scale = ident(scale_rows[0], "SCALE")
@@ -1018,18 +1102,27 @@ def validate(data, ctx):
         require(lid in lines and ident(move, "INVUSEID") == ctx["id"], "MTR al unei alte linii/document.")
         line = lines[lid]
         to_site = destination_site(line, site, data["receipts"])
-        paired = [r for r in data["receipts"] if ident(r, "RECEIPTREF") == mid]
-        ref_ok = blank(move.get("RECEIPTREF")) or (len(paired) == 1 and ident(move, "RECEIPTREF") == ident(paired[0], "MATRECTRANSID"))
-        # Cu HOLDING: SHIPTRANSFER poate indica destinatia finala sau HOLDING-ul receptiei.
-        route_to = set([text(line["TOSTORELOC"])])
-        if paired:
-            route_to.add(text(paired[0]["TOSTORELOC"]))
-        require(text(move["ISSUETYPE"]) == "SHIPTRANSFER" and ref_ok and
-                text(move["ITEMNUM"]) == text(line["ITEMNUM"]) and text(move["ITEMSETID"]) == scope["itemset"] and
-                text(move["SITEID"]) in (site, to_site) and text(move["FROMSITEID"]) == site and text(move["ORGID"]) == org and
-                text(move["FROMSTORELOC"]) == source and text(move["TOSTORELOC"]) in route_to and
-                number(move["QUANTITY"]).signum() > 0 and number(move["UNITCOST"]).signum() >= 0,
-                "MTR %s nu este o expediere pozitiva conforma rutei bonului." % mid)
+        if direct:
+            require(text(move["ISSUETYPE"]) == "TRANSFER" and
+                    text(move["ITEMNUM"]) == text(line["ITEMNUM"]) and text(move["ITEMSETID"]) == scope["itemset"] and
+                    text(move.get("SITEID") or to_site) in (site, to_site) and
+                    text(move.get("FROMSITEID") or site) == site and text(move["ORGID"]) == org and
+                    text(move["FROMSTORELOC"]) == source and text(move["TOSTORELOC"]) == text(line["TOSTORELOC"]) and
+                    number(move["QUANTITY"]).signum() > 0 and number(move["UNITCOST"]).signum() >= 0,
+                    "MTR %s nu este un TRANSFER intern conform rutei bonului." % mid)
+        else:
+            paired = [r for r in data["receipts"] if ident(r, "RECEIPTREF") == mid]
+            ref_ok = blank(move.get("RECEIPTREF")) or (len(paired) == 1 and ident(move, "RECEIPTREF") == ident(paired[0], "MATRECTRANSID"))
+            # Cu HOLDING: SHIPTRANSFER poate indica destinatia finala sau HOLDING-ul receptiei.
+            route_to = set([text(line["TOSTORELOC"])])
+            if paired:
+                route_to.add(text(paired[0]["TOSTORELOC"]))
+            require(text(move["ISSUETYPE"]) == "SHIPTRANSFER" and ref_ok and
+                    text(move["ITEMNUM"]) == text(line["ITEMNUM"]) and text(move["ITEMSETID"]) == scope["itemset"] and
+                    text(move["SITEID"]) in (site, to_site) and text(move["FROMSITEID"]) == site and text(move["ORGID"]) == org and
+                    text(move["FROMSTORELOC"]) == source and text(move["TOSTORELOC"]) in route_to and
+                    number(move["QUANTITY"]).signum() > 0 and number(move["UNITCOST"]).signum() >= 0,
+                    "MTR %s nu este o expediere pozitiva conforma rutei bonului." % mid)
         require(all(blank(move.get(k)) for k in ("FROMBIN", "FROMLOT", "FROMCONDITIONCODE")),
                 "MTR %s are bin/lot/condition neacoperit." % mid)
         require(blank(move.get("CONSIGNMENT")) or equal(move["CONSIGNMENT"], "0"), "Consignatia nu este acoperita.")
@@ -1061,25 +1154,36 @@ def validate(data, ctx):
                 blank(row.get("RECTRANSID")), "Linie de expediere cu ruta/articol/receptie neconforma.")
     for mid, move in moves.items():
         related = [r for r in data["journal"] if ident(r, "CXREFID") == mid]
-        require(len(related) <= 1, "Jurnal duplicat pentru MTR %s." % mid)
-        for row in related:
-            require(text(row["CXREF"]) == "SHIPTRANSFER" and text(row["ITEMNUM"]) == text(move["ITEMNUM"]) and
-                    text(row["SITEID"]) == site and text(row["LOCATION"]) == source and
-                    equal(row["UNITCOST"], move["UNITCOST"]) and
-                    number(row["CXQTY"]).add(number(move["QUANTITY"])).signum() == 0,
-                    "Jurnal neconform MTR %s; nu corectam aici alte diferente de pret." % mid)
-    if not received:
+        if direct:
+            # Transfer intern: tipic 2 randuri CXSTOCURI (sursa -, destinatie +).
+            require(1 <= len(related) <= 2, "Jurnal CXSTOCURI neconform pentru TRANSFER %s." % mid)
+            for row in related:
+                require(text(row.get("CXREF")) in ("TRANSFER", "MATRECTRANS") and
+                        text(row["ITEMNUM"]) == text(move["ITEMNUM"]) and
+                        equal(row["UNITCOST"], move["UNITCOST"]),
+                        "Jurnal neconform MTR %s; nu corectam aici alte diferente de pret." % mid)
+        else:
+            require(len(related) <= 1, "Jurnal duplicat pentru MTR %s." % mid)
+            for row in related:
+                require(text(row["CXREF"]) == "SHIPTRANSFER" and text(row["ITEMNUM"]) == text(move["ITEMNUM"]) and
+                        text(row["SITEID"]) == site and text(row["LOCATION"]) == source and
+                        equal(row["UNITCOST"], move["UNITCOST"]) and
+                        number(row["CXQTY"]).add(number(move["QUANTITY"])).signum() == 0,
+                        "Jurnal neconform MTR %s; nu corectam aici alte diferente de pret." % mid)
+    if not received and not direct:
         require(not [r for r in data["fifo"] if
             (text(r.get("REFOBJECT")) == "MATRECTRANS" and not blank(r.get("REFOBJECTID")) and ident(r, "REFOBJECTID") in moves) or
             (text(r.get("REFOBJECT")) == "INVUSELINE" and not blank(r.get("REFOBJECTID")) and ident(r, "REFOBJECTID") in lines)],
             "Exista straturi FIFO legate de expedierile de anulat; structura necesita clarificare.")
     plan = dict(restoration=[], balances=[], fifo_moves=[], assets=[], reopen=[], folosinta_close=[],
-                assettrans_delete=[], value=unicode(total(data["transfers"], "LINECOST")), split_map=split_map,
-                received=received, returned=bool(data["returns"]))
-    plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, received)
+                assettrans_delete=[], value=unicode(total(move_rows, "LINECOST")), split_map=split_map,
+                received=received, returned=bool(data["returns"]), direct=direct)
+    plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, received or direct)
     # CURBAL sursa/destinatie: niciodata din CXCANTRAN - Check FIFO manual.
     plan["balances"] = []
-    if data["returns"]:
+    if direct:
+        plan_direct_transfers(data, plan, moves, lines, source, site)
+    elif data["returns"]:
         plan_receipts(data, plan, moves, lines, source, site, apply_stock=False)
         plan_full_return(data, plan, moves, lines, source, site)
     elif received:
