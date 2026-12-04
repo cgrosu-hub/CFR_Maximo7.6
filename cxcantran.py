@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.5 - INSERTITEM de pe transfer se sterge odata cu tranzactia
+# VERSION:              3.0.6 - INSERTITEM cu cantitate 0 ramane
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.5"
+VERSION = "3.0.6"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -753,9 +753,11 @@ def plan_full_return(data, plan, moves, lines, source, site):
 
 def plan_invtrans(data, plan):
     # INVTRANS de transfer este jurnalul standard Maximo, nu o ajustare separata.
-    # Se sterge odata cu MATRECTRANS. Soldul se corecteaza doar din planul de transfer.
+    # Se sterge odata cu MATRECTRANS. INSERTITEM cu cantitate 0 ramane:
+    # a inregistrat articolul in gestiune, inainte de receptia cantitatii.
     parents = rowmap(data["mtr"], "MATRECTRANSID")
     grouped = {}
+    plan["invtrans_keep"] = []
     for row in data["invtrans"]:
         mid = ident(row, "MATRECTRANSID")
         parent = parents.get(mid)
@@ -769,24 +771,27 @@ def plan_invtrans(data, plan):
         require(loc in (text(parent.get("FROMSTORELOC")), text(parent.get("TOSTORELOC"))) and
                 text(row.get("SITEID")) in (text(parent.get("SITEID")), text(parent.get("FROMSITEID"))),
                 "INVTRANS %s nu este pe ruta transferului." % row["INVTRANSID"])
-        row_qty = number(row["QUANTITY"]).abs()
-        # INSERTITEM cu cantitate 0 doar inregistreaza articolul in gestiune.
-        if not (kind == "INSERTITEM" and row_qty.signum() == 0):
-            require(row_qty.compareTo(number(parent["QUANTITY"]).abs()) == 0,
-                    "INVTRANS %s are alta cantitate decat tranzactia %s." % (row["INVTRANSID"], mid))
         require(all(blank(row.get(k)) for k in ("BINNUM", "LOTNUM", "CONDITIONCODE")),
                 "INVTRANS %s are bin/lot/condition." % row["INVTRANSID"])
         require(blank(row.get("CONSIGNMENT")) or equal(row.get("CONSIGNMENT"), "0"),
                 "INVTRANS %s este consignatie." % row["INVTRANSID"])
         require(blank(row.get("CXSENTEBS")) or equal(row.get("CXSENTEBS"), "0"),
                 "INVTRANS %s este trimis catre EBS." % row["INVTRANSID"])
+        row_qty = number(row["QUANTITY"]).abs()
+        # Cantitate 0: articolul a fost doar inregistrat in gestiune. Randul ramane.
+        if kind == "INSERTITEM" and row_qty.signum() == 0:
+            plan["invtrans_keep"].append(row)
+            continue
+        require(row_qty.compareTo(number(parent["QUANTITY"]).abs()) == 0,
+                "INVTRANS %s are alta cantitate decat tranzactia %s." % (row["INVTRANSID"], mid))
         grouped.setdefault(mid, []).append(row)
     for mid, rows in grouped.items():
         keys = set((text(r.get("TRANSTYPE")), text(r.get("STORELOC"))) for r in rows)
         require(len(rows) <= 2 and len(keys) == len(rows),
                 "INVTRANS duplicat pentru tranzactia %s." % mid)
     require(not data["invtrans_journal"], "INVTRANS are jurnal CXSTOCURI; nu stergem o ajustare de stoc.")
-    own = set(ident(r, "INVTRANSID") for r in data["invtrans"])
+    own = set(ident(r, "INVTRANSID") for r in data["invtrans"] if ident(r, "INVTRANSID") not in
+              set(ident(k, "INVTRANSID") for k in plan["invtrans_keep"]))
     seen = set(ident(r, "INVLIFOFIFOCOSTID") for r in plan.get("fifo_delete", []))
     for layer in data["fifo"]:
         if text(layer.get("REFOBJECT")) != "INVTRANS" or blank(layer.get("REFOBJECTID")) or ident(layer, "REFOBJECTID") not in own:
@@ -939,6 +944,11 @@ def status_memo(operation_id):
     return value
 
 
+def kept_child(row, plan):
+    kept = set(ident(r, "INVTRANSID") for r in plan.get("invtrans_keep", []))
+    return text(row.get("LDOWNERTABLE")) == "INVTRANS" and not blank(row.get("LDKEY")) and ident(row, "LDKEY") in kept
+
+
 def apply(db, ctx, data, plan, user, operation_id):
     restored = []
     for move in plan.get("fifo_moves", []):
@@ -981,12 +991,13 @@ def apply(db, ctx, data, plan, user, operation_id):
     for table, key, rows in (
         ("CXFOLOSINTA", "CXFOLOSINTAID", plan.get("folosinta_delete", [])),
         ("ASSETTRANS", "ASSETTRANSID", plan.get("assettrans_delete", [])),
-        ("LONGDESCRIPTION", "LONGDESCRIPTIONID", data["child_ld"]),
+        ("LONGDESCRIPTION", "LONGDESCRIPTIONID", [r for r in data["child_ld"] if not kept_child(r, plan)]),
         ("SHIPMENTLINE", "SHIPMENTLINEID", data["shiplines"]),
         ("SHIPMENT", "SHIPMENTID", data["shipments"]),
         ("INVLIFOFIFOCOST", "INVLIFOFIFOCOSTID", plan.get("fifo_delete", [])),
         ("CXSTOCURI", "CXSTOCURIID", data["journal"]),
-        ("INVTRANS", "INVTRANSID", data["invtrans"]),
+        ("INVTRANS", "INVTRANSID", [r for r in data["invtrans"] if ident(r, "INVTRANSID") not in
+            set(ident(k, "INVTRANSID") for k in plan.get("invtrans_keep", []))]),
         ("MATRECTRANS", "MATRECTRANSID", data["mtr"]),
         ("INVUSELINESPLIT", "INVUSELINESPLITID", data["splits"])):
         db.delete_rows(table, key, rows)
@@ -1031,9 +1042,15 @@ def verify(db, ctx, before, plan, restored):
     h = after["header"]
     require(text(h["STATUS"]) == "CANCELLED", "Control final antet esuat: statusul nu este CANCELLED.")
     same_rows(before["lines"], after["lines"], "INVUSELINEID")
-    for key in ("splits", "mtr", "shipments", "shiplines", "journal", "child_ld", "matuse",
-                "assettrans", "invtrans", "invtrans_journal", "folosinta", "reservations", "workflow", "line_links"):
+    for key in ("splits", "mtr", "shipments", "shiplines", "journal", "matuse",
+                "assettrans", "invtrans_journal", "folosinta", "reservations", "workflow", "line_links"):
         require(not after[key], "Efecte reziduale in " + key + "; se revine integral.")
+    kept = set(ident(r, "INVTRANSID") for r in plan.get("invtrans_keep", []))
+    require(set(ident(r, "INVTRANSID") for r in after["invtrans"]) == kept, "INVTRANS neasteptat dupa anulare.")
+    same_rows([r for r in before["invtrans"] if ident(r, "INVTRANSID") in kept], after["invtrans"], "INVTRANSID")
+    require(not [r for r in after["child_ld"] if not kept_child(r, plan)], "Efecte reziduale in child_ld; se revine integral.")
+    same_rows([r for r in before["child_ld"] if kept_child(r, plan)],
+              [r for r in after["child_ld"] if kept_child(r, plan)], "LONGDESCRIPTIONID")
     for table, key in (("inventories", "INVENTORYID"), ("locations", "LOCATIONSID"),
                        ("proof_mtr", "MATRECTRANSID"), ("proof_children", "MATRECTRANSID"),
                        ("proof_initial", "CXSTOCURIID"), ("proof_headers", "INVUSEID")):
