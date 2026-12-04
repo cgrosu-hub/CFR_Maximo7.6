@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.3 - retur integral: sterge SHIPRETURN, fara a doua miscare de stoc
+# VERSION:              3.0.4 - sterge INVTRANS de transfer, nu blocheaza anularea
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.3"
+VERSION = "3.0.4"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -331,6 +331,9 @@ def collect(db, ctx, lock=False, scope=None):
     data["matuse"] = db.query("SELECT * FROM MATUSETRANS WHERE INVUSEID=? OR INVUSELINEID IN (" + lids + ")", (ctx["id"],))
     data["assettrans"] = db.query("SELECT * FROM ASSETTRANS WHERE MATRECTRANSID IN (" + mids + ")")
     data["invtrans"] = db.query("SELECT * FROM INVTRANS WHERE MATRECTRANSID IN (" + mids + ")")
+    it_ids = [ident(r, "INVTRANSID") for r in data["invtrans"]]
+    data["invtrans_journal"] = db.query(locked(
+        "SELECT * FROM CXSTOCURI WHERE CXREFMBO='INVTRANS' AND CXREFID IN (" + ids(it_ids) + ")", lock)) if it_ids else []
     data["folosinta"] = db.query("SELECT * FROM CXFOLOSINTA WHERE "
         "(CXREFMBO='MATRECTRANS' AND CXREFID IN (" + mids + ")) OR "
         "(CXREFMBOTO='MATRECTRANS' AND CXREFIDTO IN (" + mids + ")) OR "
@@ -342,6 +345,7 @@ def collect(db, ctx, lock=False, scope=None):
     data["workflow"] = db.query("SELECT * FROM WFASSIGNMENT WHERE OWNERTABLE='INVUSE' AND OWNERID=? AND ASSIGNSTATUS='ACTIVE'", (ctx["id"],))
     owner_tests = [("INVUSELINE", scope["line_ids"]), ("MATRECTRANS", scope["mtr_ids"]),
                    ("SHIPMENT", scope["ship_ids"]), ("SHIPMENTLINE", scope["shipline_ids"]),
+                   ("INVTRANS", [ident(r, "INVTRANSID") for r in data["invtrans"]]),
                    ("INVUSELINESPLIT", [ident(r, "INVUSELINESPLITID") for r in data["splits"]])]
     # Retinem si spliturile sterse pentru verificarea finala.
     if "split_ids" not in scope:
@@ -747,13 +751,57 @@ def plan_full_return(data, plan, moves, lines, source, site):
             plan["fifo_delete"].append(layer)
 
 
+def plan_invtrans(data, plan):
+    # INVTRANS de transfer este jurnalul standard Maximo, nu o ajustare separata.
+    # Se sterge odata cu MATRECTRANS. Soldul se corecteaza doar din planul de transfer.
+    parents = rowmap(data["mtr"], "MATRECTRANSID")
+    grouped = {}
+    for row in data["invtrans"]:
+        mid = ident(row, "MATRECTRANSID")
+        parent = parents.get(mid)
+        require(parent is not None, "INVTRANS %s nu apartine bonului." % row["INVTRANSID"])
+        kind = text(row.get("TRANSTYPE"))
+        require(kind in ("TRANSFER", "SHIPTRANSFER", "SHIPRECEIPT"),
+                "INVTRANS %s are tipul %s; nu stergem ajustari de stoc." % (row["INVTRANSID"], kind))
+        require(text(row.get("ITEMNUM")) == text(parent["ITEMNUM"]) and text(row.get("ORGID")) == text(parent["ORGID"]),
+                "INVTRANS %s nu corespunde articolului tranzactiei." % row["INVTRANSID"])
+        loc = text(row.get("STORELOC"))
+        require(loc in (text(parent.get("FROMSTORELOC")), text(parent.get("TOSTORELOC"))) and
+                text(row.get("SITEID")) in (text(parent.get("SITEID")), text(parent.get("FROMSITEID"))),
+                "INVTRANS %s nu este pe ruta transferului." % row["INVTRANSID"])
+        require(number(row["QUANTITY"]).abs().compareTo(number(parent["QUANTITY"]).abs()) == 0,
+                "INVTRANS %s are alta cantitate decat tranzactia %s." % (row["INVTRANSID"], mid))
+        require(all(blank(row.get(k)) for k in ("BINNUM", "LOTNUM", "CONDITIONCODE")),
+                "INVTRANS %s are bin/lot/condition." % row["INVTRANSID"])
+        require(blank(row.get("CONSIGNMENT")) or equal(row.get("CONSIGNMENT"), "0"),
+                "INVTRANS %s este consignatie." % row["INVTRANSID"])
+        require(blank(row.get("CXSENTEBS")) or equal(row.get("CXSENTEBS"), "0"),
+                "INVTRANS %s este trimis catre EBS." % row["INVTRANSID"])
+        grouped.setdefault(mid, []).append(row)
+    for mid, rows in grouped.items():
+        require(len(rows) <= 2 and len(set(text(r.get("STORELOC")) for r in rows)) == len(rows),
+                "INVTRANS duplicat pentru tranzactia %s." % mid)
+    require(not data["invtrans_journal"], "INVTRANS are jurnal CXSTOCURI; nu stergem o ajustare de stoc.")
+    own = set(ident(r, "INVTRANSID") for r in data["invtrans"])
+    seen = set(ident(r, "INVLIFOFIFOCOSTID") for r in plan.get("fifo_delete", []))
+    for layer in data["fifo"]:
+        if text(layer.get("REFOBJECT")) != "INVTRANS" or blank(layer.get("REFOBJECTID")) or ident(layer, "REFOBJECTID") not in own:
+            continue
+        require(number(layer["QUANTITY"]).signum() == 0,
+                "FIFO %s inca are cantitate pe INVTRANS %s." % (layer["INVLIFOFIFOCOSTID"], layer["REFOBJECTID"]))
+        lid = ident(layer, "INVLIFOFIFOCOSTID")
+        if lid not in seen:
+            seen.add(lid)
+            plan.setdefault("fifo_delete", []).append(layer)
+
+
 def validate(data, ctx):
     h, scope = data["header"], data["scope"]
     header_scope(h, ctx)
     lines = rowmap(data["lines"], "INVUSELINEID")
     moves = rowmap(data["transfers"], "MATRECTRANSID")
     require(bool(lines) and bool(moves), "Document fara linii/miscari.")
-    for key in ("matuse", "invtrans", "reservations", "workflow", "line_links"):
+    for key in ("matuse", "reservations", "workflow", "line_links"):
         require(not data[key], "Anulare blocata: dependente in " + key + ".")
     source, site, org = text(h["FROMSTORELOC"]), text(h["SITEID"]), text(h["ORGID"])
     received = text(h["RECEIPTS"]) == "COMPLETE"
@@ -854,6 +902,7 @@ def validate(data, ctx):
         plan_receipts(data, plan, moves, lines, source, site)
     else:
         resolve_origins(data, plan)
+    plan_invtrans(data, plan)
     plan["marker"] = "CXCANTRAN_%s_%s_%s_%s_V3" % (ctx["id"], min(moves), max(moves), len(moves))
     require(not any(plan["marker"] in (r.get("LDTEXT") or "") for r in data["header_ld"]),
             "Aceasta operatie are deja audit; nu repetam restituirea.")
@@ -933,6 +982,7 @@ def apply(db, ctx, data, plan, user, operation_id):
         ("SHIPMENT", "SHIPMENTID", data["shipments"]),
         ("INVLIFOFIFOCOST", "INVLIFOFIFOCOSTID", plan.get("fifo_delete", [])),
         ("CXSTOCURI", "CXSTOCURIID", data["journal"]),
+        ("INVTRANS", "INVTRANSID", data["invtrans"]),
         ("MATRECTRANS", "MATRECTRANSID", data["mtr"]),
         ("INVUSELINESPLIT", "INVUSELINESPLITID", data["splits"])):
         db.delete_rows(table, key, rows)
@@ -978,7 +1028,7 @@ def verify(db, ctx, before, plan, restored):
     require(text(h["STATUS"]) == "CANCELLED", "Control final antet esuat: statusul nu este CANCELLED.")
     same_rows(before["lines"], after["lines"], "INVUSELINEID")
     for key in ("splits", "mtr", "shipments", "shiplines", "journal", "child_ld", "matuse",
-                "assettrans", "invtrans", "folosinta", "reservations", "workflow", "line_links"):
+                "assettrans", "invtrans", "invtrans_journal", "folosinta", "reservations", "workflow", "line_links"):
         require(not after[key], "Efecte reziduale in " + key + "; se revine integral.")
     for table, key in (("inventories", "INVENTORYID"), ("locations", "LOCATIONSID"),
                        ("proof_mtr", "MATRECTRANSID"), ("proof_children", "MATRECTRANSID"),
