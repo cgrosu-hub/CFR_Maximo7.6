@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0 - receptii, rotative, CANCELLED, FIFO mutare locatie
+# VERSION:              3.0.1 - confirmare si refresh: CANCELLED, liniile raman
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0"
+VERSION = "3.0.1"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -993,13 +993,15 @@ def confirmation_text(ctx, data, plan):
     lines = ["CONFIRMA ANULAREA TRANSFERULUI", "Bon Maximo: %s / Site: %s" % (ctx["bon"], ctx["site"]),
              "Bon CFR: " + (text(h.get("CXBONCONSUM")) or "-"),
              "Din gestiune: " + text(h["FROMSTORELOC"]), "Catre: " + ", ".join(destination),
-             "Articole de restituit in sursa:"]
-    for row in sorted(plan["balances"], key=lambda value: value["ITEMNUM"]):
-        lines.append("%s: %s %s" % (row["ITEMNUM"], display_number(row["QUANTITY"]), units[row["ITEMNUM"]]))
+             "Miscari de sold (plus = sursa, minus = destinatie):"]
+    for row in sorted(plan["balances"], key=lambda value: (value["ITEMNUM"], value.get("LOCATION", ""))):
+        unit = units.get(row["ITEMNUM"], "")
+        lines.append("%s @ %s: %s %s" % (row["ITEMNUM"], row.get("LOCATION", ""), display_number(row["QUANTITY"]), unit))
     lines.append("Valoare tranzactii: " + display_number(plan["value"]))
     if not equal(h["CXTOTALCOST"], plan["value"]):
         lines.append("Total afisat pe bon: " + display_number(h["CXTOTALCOST"]))
-    lines.extend(["Bonul va reveni ENTERED, fara linii.",
+    lines.extend(["Bonul va trece in CANCELLED. Liniile INVUSELINE raman.",
+                  "Se sterg spliturile, expedierea si tranzactiile. FIFO din destinatie se muta in sursa.",
                   "Apasa Da numai daca acest bon este aprobat pentru anulare. Continui?"])
     result = "\n".join(lines)
     require(len(result) <= 8000, "Prea multe detalii pentru confirmare; nu se executa anularea.")
@@ -1112,13 +1114,13 @@ def refresh_screen(root, script_service):
     current = header.getMboForUniqueId(root.getLong("INVUSEID"))
     require(current is not None and context(current) == expected,
             "Maximo nu a putut reincarca bonul procesat dupa identificatorul sau.")
-    require(current.getString("STATUS") == "ENTERED" and equal(current.getString("CXTOTALCOST"), "0"),
-            "Antetul reincarcat nu confirma ENTERED si cost zero; verifica bonul.")
+    require(current.getString("STATUS") == "CANCELLED",
+            "Antetul reincarcat nu confirma CANCELLED; verifica bonul.")
     header.fireDataChangedEvent()
     lines = app.getDataBean("main_invuselinetab_table")
     require(lines is not None, "Tabelul liniilor nu este disponibil in aceasta aplicatie.")
     lines.reloadTable()
-    require(lines.getMboSet().isEmpty(), "Tabelul reincarcat contine linii; verifica bonul.")
+    require(not lines.getMboSet().isEmpty(), "Tabelul reincarcat nu mai contine liniile INVUSELINE; verifica bonul.")
     lines.refreshTable()
     header.refreshTable()
 
