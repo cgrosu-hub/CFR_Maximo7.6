@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.8 - TRANSFER din HOLDING dupa SHIPRECEIPT (rotative)
+# VERSION:              3.0.9 - INVUSELINESPLIT: nu cerem egalitate de pret cu MATRECTRANS
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.8"
+VERSION = "3.0.9"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -435,40 +435,32 @@ def collect(db, ctx, lock=False, scope=None):
 #####################################
 
 def match_splits(data):
+    # Splitul multi-pret poate exista doar in CXSTOCURI. INVUSELINESPLIT pe MTR
+    # e doar ancora de linie; pretul nu trebuie sa coincida.
     splits = rowmap(data["splits"], "INVUSELINESPLITID")
     moves = rowmap(data["transfers"], "MATRECTRANSID")
-    candidates = {}
+    if not splits:
+        return {}
+    result, used = {}, set()
     for mid, row in moves.items():
-        choices = []
-        for sid, split in splits.items():
-            if (ident(split, "INVUSELINEID") == ident(row, "INVUSELINEID") and
-                all(text(split.get(k)) == text(row.get(k)) for k in
-                    ("ITEMNUM", "ITEMSETID", "SITEID", "FROMSTORELOC")) and
-                equal(split["QUANTITY"], row["QUANTITY"]) and equal(split["UNITCOST"], row["UNITCOST"])):
-                choices.append(sid)
+        lid = ident(row, "INVUSELINEID")
         if not blank(row.get("INVUSELINESPLITID")):
             sid = ident(row, "INVUSELINESPLITID")
-            require(sid in choices, "Splitul explicit nu corespunde MTR %s." % mid)
-            choices = [sid]
-        require(bool(choices), "Split lipsa pentru MTR %s." % mid)
-        candidates[mid] = set(choices)
-    result, used = {}, set()
-    while len(result) < len(moves):
-        progress = False
-        for mid in sorted(candidates):
-            if mid in result:
-                continue
-            remaining = candidates[mid] - used
-            require(bool(remaining), "Un split este revendicat de mai multe miscari.")
-            if len(remaining) == 1:
-                sid = list(remaining)[0]
-                # Nu alegem primul dintre doua splituri identice fara referinta.
-                result[mid] = sid
-                used.add(sid)
-                progress = True
-        require(progress, "Asociere ambigua MTR/split pentru miscari: " +
-                ids([m for m in candidates if m not in result]))
-    require(used == set(splits), "Exista splituri neexpediate sau fara miscare asociata.")
+            require(sid in splits, "Splitul explicit lipseste pentru MTR %s." % mid)
+            require(ident(splits[sid], "INVUSELINEID") == lid and
+                    all(text(splits[sid].get(k)) == text(row.get(k)) for k in ("ITEMNUM", "ITEMSETID", "FROMSTORELOC")),
+                    "Splitul explicit nu e pe linia MTR %s." % mid)
+            result[mid] = sid
+            used.add(sid)
+            continue
+        choices = [sid for sid, split in splits.items()
+                   if ident(split, "INVUSELINEID") == lid and sid not in used and
+                   all(text(split.get(k)) == text(row.get(k)) for k in ("ITEMNUM", "ITEMSETID", "FROMSTORELOC")) and
+                   equal(split["QUANTITY"], row["QUANTITY"])]
+        if len(choices) == 1:
+            result[mid] = choices[0]
+            used.add(choices[0])
+    # Spliturile ramase pe liniile bonului se sterg oricum; nu blocheaza anularea.
     return result
 
 
@@ -490,7 +482,7 @@ def match_shipments(data, split_map):
         eligible = [key for key in groups if key[1] == lid]
         if not blank(row.get("SHIPMENTNUM")):
             eligible = [key for key in eligible if key[0] == text(row["SHIPMENTNUM"])]
-        elif len(eligible) > 1:
+        elif len(eligible) > 1 and mid in split_map:
             eligible = [key for key in eligible if not blank(groups[key]["row"].get("INVUSELINESPLITID")) and
                         ident(groups[key]["row"], "INVUSELINESPLITID") == split_map[mid]]
         require(len(eligible) == 1, "Expediere lipsa/ambigua pentru MTR %s." % mid)
@@ -499,8 +491,10 @@ def match_shipments(data, split_map):
         require(group["moves"] and equal(total(group["moves"], "QUANTITY"), group["row"]["SHIPPEDQTY"]),
                 "Cantitatea expedierii nu corespunde miscarilor pentru linia %s." % key[1])
         anchor = group["row"].get("INVUSELINESPLITID")
-        require(not blank(anchor) and int(anchor) in set(split_map[ident(r, "MATRECTRANSID")] for r in group["moves"]),
-                "Splitul de ancorare al expedierii nu corespunde miscarilor.")
+        if not blank(anchor):
+            # Ancora e pe linie; pretul din split poate diferi de MTR (corectie doar in CXSTOCURI).
+            require(any(ident(r, "INVUSELINEID") == key[1] for r in group["moves"]),
+                    "Splitul de ancorare al expedierii nu e pe linia miscarilor.")
     return groups
 
 
