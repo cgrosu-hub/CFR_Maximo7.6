@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.11 - CXFOLOSINTA doar UPDATE; mai multe SHIPMENTLINE pe o linie
+# VERSION:              3.0.12 - origin rotativ: pret + ASSETTRANS + ultima receptie
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.11"
+VERSION = "3.0.12"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -665,11 +665,41 @@ def plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, rec
 def rotating_origin(data, rot, item, source, site, unitcost):
     # Stratul FIFO al activului trebuie sa arate din nou spre receptia lui,
     # nu spre SHIPRECEIPT-ul pe care il stergem.
+    # Cand exista mai multe MTR pe acelasi activ/gestiune (ex. RECEIPT dublu
+    # sau TRANSFER vechi), alegem dupa pret, tip, ASSETTRANS, apoi ID maxim.
     own = set(ident(r, "MATRECTRANSID") for r in data["mtr"])
+    receive_types = set(["RECEIPT", "SHIPRECEIPT", "TRANSFER"])
     hits = [r for r in data["origin_mtr"] if text(r.get("ROTASSETNUM")) == rot and text(r.get("ITEMNUM")) == item and
             text(r.get("TOSTORELOC")) == source and text(r.get("SITEID")) == site and
-            ident(r, "MATRECTRANSID") not in own and blank(r.get("INVUSEID"))]
-    require(len(hits) == 1 and equal(hits[0]["UNITCOST"], unitcost) and equal(hits[0]["QUANTITY"], "1"),
+            ident(r, "MATRECTRANSID") not in own and text(r.get("ISSUETYPE")) in receive_types and
+            equal(r.get("QUANTITY"), "1") and equal(r.get("UNITCOST"), unitcost)]
+    if len(hits) > 1:
+        # Prefer receptia fara INVUSEID (PO/intrare initiala).
+        bare = [r for r in hits if blank(r.get("INVUSEID"))]
+        if bare:
+            hits = bare
+    if len(hits) > 1:
+        receipt_only = [r for r in hits if text(r.get("ISSUETYPE")) == "RECEIPT"]
+        if receipt_only:
+            hits = receipt_only
+    if len(hits) > 1:
+        history = [h for h in (data.get("asset_history") or []) if text(h.get("ASSETNUM")) == rot]
+        own_at = [h for h in history if not blank(h.get("MATRECTRANSID")) and ident(h, "MATRECTRANSID") in own]
+        before_id = min(ident(h, "ASSETTRANSID") for h in own_at) if own_at else None
+        into_source = [h for h in history
+                       if text(h.get("TOLOC")) == source and text(h.get("SITEID")) == site and
+                       not blank(h.get("MATRECTRANSID")) and ident(h, "MATRECTRANSID") not in own and
+                       (before_id is None or ident(h, "ASSETTRANSID") < before_id)]
+        if into_source:
+            last = max(into_source, key=lambda h: ident(h, "ASSETTRANSID"))
+            matched = [r for r in hits if ident(r, "MATRECTRANSID") == ident(last, "MATRECTRANSID")]
+            if matched:
+                hits = matched
+    if len(hits) > 1:
+        # Ultima receptie cu acelasi pret — nu alegem un pret diferit.
+        latest = max(ident(r, "MATRECTRANSID") for r in hits)
+        hits = [r for r in hits if ident(r, "MATRECTRANSID") == latest]
+    require(len(hits) == 1,
             "Receptia originala a activului %s in %s nu este unica (gasite %s)." % (rot, source, len(hits)))
     return ident(hits[0], "MATRECTRANSID")
 
