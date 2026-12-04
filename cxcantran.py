@@ -1,13 +1,13 @@
 #-------------------------------------------------------------
 # AUTOSCRIPT:            CXCANTRAN
 # DESCRIPTION:          Anulare transfer INVUSE.USETYPE=TRANSFER.
-#                       SHIPPED, cu sau fara receptie (NONE/COMPLETE).
+#                       SHIPPED sau COMPLETE, cu sau fara receptie (NONE/COMPLETE).
 #                       Orice tip de locatie, orice site, rotativ sau nu.
 #                       FIFO destinatie: UPDATE LOCATION spre sursa (nu DELETE).
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.16 - ASCII only in mesaje (fix ascii codec Jython)
+# VERSION:              3.0.17 - permite INVUSE.STATUS=COMPLETE pe langa SHIPPED
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -32,7 +32,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.16"
+VERSION = "3.0.17"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -243,7 +243,8 @@ def context(root):
 def header_scope(header, ctx):
     require((ident(header, "INVUSEID"), text(header["INVUSENUM"]), text(header["SITEID"])) ==
             (ctx["id"], ctx["bon"], ctx["site"]), "Antetul nu corespunde bonului deschis.")
-    require(text(header["STATUS"]) == "SHIPPED", "Bonul nu este SHIPPED; nu se restituie din nou cantitati.")
+    require(text(header["STATUS"]) in ("SHIPPED", "COMPLETE"),
+            "Bonul nu este SHIPPED/COMPLETE; nu se restituie din nou cantitati.")
     require(text(header["USETYPE"]) == "TRANSFER", "CXCANTRAN anuleaza numai INVUSE.USETYPE=TRANSFER.")
     require(text(header["RECEIPTS"]) in ("NONE", "COMPLETE"),
             "RECEIPTS=%s neacoperit. Sunt permise NONE sau COMPLETE." % text(header["RECEIPTS"]))
@@ -1183,7 +1184,7 @@ def apply(db, ctx, data, plan, user, operation_id):
         "VALUES (?,?,?,?,'CANCELLED',?,CURRENT TIMESTAMP,?)",
         (db.next_id("INVUSESTATUSSEQ"), ctx["bon"], ctx["site"], data["header"]["ORGID"], user, status_memo(operation_id)), 1)
     db.write("UPDATE INVUSE SET STATUS='CANCELLED', STATUSDATE=CURRENT TIMESTAMP, CHANGEBY=?, CHANGEDATE=CURRENT TIMESTAMP, "
-        "HASLD=1 WHERE INVUSEID=? AND STATUS='SHIPPED' AND ROWSTAMP=?",
+        "HASLD=1 WHERE INVUSEID=? AND STATUS IN ('SHIPPED','COMPLETE') AND ROWSTAMP=?",
         (user, ctx["id"], number(data["header"]["ROWSTAMP"])), 1)
     return restored
 
