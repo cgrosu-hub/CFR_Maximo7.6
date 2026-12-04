@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.12 - origin rotativ: pret + ASSETTRANS + ultima receptie
+# VERSION:              3.0.13 - rotativ deja in sursa: nu mai mutam ASSET
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.12"
+VERSION = "3.0.13"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -815,9 +815,16 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
                                             LOCATION=source, SITEID=site, FROM_LOCATION=to_loc, FROM_SITE=to_site,
                                             REFOBJECTID=origin_id))
         if rot:
-            hits = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and text(a["SITEID"]) == to_site]
-            require(len(hits) == 1 and text(hits[0]["LOCATION"]) == to_loc, "Activul %s nu este in destinatia %s." % (rot, to_loc))
-            plan["assets"].append(dict(ASSETNUM=rot, FROM_SITE=to_site, FROM_LOCATION=to_loc, SITEID=site, LOCATION=source))
+            # Daca ASSET e deja in gestiunea sursa, nu il mai mutam (nu atinge
+            # alte tranzactii). FIFO/sold destinatie se intorc separat.
+            at_source = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and
+                         text(a["SITEID"]) == site and text(a["LOCATION"]) == source]
+            if not at_source:
+                hits = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and text(a["SITEID"]) == to_site]
+                require(len(hits) == 1 and text(hits[0]["LOCATION"]) == to_loc,
+                        "Activul %s nu este in destinatia %s." % (rot, to_loc))
+                plan["assets"].append(dict(ASSETNUM=rot, FROM_SITE=to_site, FROM_LOCATION=to_loc,
+                                            SITEID=site, LOCATION=source))
         dest = balance_row(data, text(move["ITEMNUM"]), to_site, to_loc, text(data["header"]["ORGID"]))
         add_balance(plan, dest, text(move["ITEMNUM"]), to_loc, to_site, number(move["QUANTITY"]).negate())
     if not apply_stock:
