@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.14 - FIFO holding/deja in sursa la anulare receptie
+# VERSION:              3.0.15 - fara UPDATE pe INVBALANCES (Check FIFO manual)
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -16,6 +16,8 @@
 # Se foloseste data documentului de intrare/INITIAL, conform regulii
 # aprobate. Nu pretindem recuperarea datei native a unui strat sters.
 # O sursa ambigua, receptiile, retururile sau dependentele blocheaza.
+# INVBALANCES.CURBAL: nu se actualizeaza aici; aliniază manual cu Check FIFO
+# pe sursa si destinatie dupa anulare.
 #
 # MODURI:
 # Actiune directa: CHECK, confirmare Da/Nu, apoi EXECUTE numai dupa Da.
@@ -30,7 +32,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.14"
+VERSION = "3.0.15"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -614,7 +616,7 @@ def plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, rec
         selected = [r for r in moves.values() if text(r["ITEMNUM"]) == item]
         require(all(text(r["RECEIVEDUNIT"]) == text(inv[0].get("ISSUEUNIT")) for r in selected),
                 "Unitatea tranzactiei difera de unitatea inventarului pentru articolul " + item)
-        add_balance(plan, balance_row(data, item, site, source, org), item, source, site, total(selected, "QUANTITY"))
+        # ponytail: CURBAL nu se atinge aici — aliniază manual cu Check FIFO dupa anulare.
     mids = set(moves)
     known = (mids | set(ident(r, "MATRECTRANSID") for r in data["receipts"]) |
              set(ident(r, "MATRECTRANSID") for r in data["returns"]) |
@@ -804,19 +806,16 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
                   ident(r, "REFOBJECTID") in ref_set]
         rot = text(move.get("ROTASSETNUM")) or text(rec.get("ROTASSETNUM")) or (text(hold.get("ROTASSETNUM")) if hold else None)
         # Unde e stratul: destinatie finala, HOLDING (H01), sau deja in sursa.
-        # Nu atingem FIFO/sold care nu mai indica MTR-urile acestui bon.
+        # Nu atingem FIFO care nu mai indica MTR-urile acestui bon.
+        # CURBAL: nu se modifica aici (Check FIFO manual dupa anulare).
         from_loc, from_site = to_loc, to_site
-        do_balance = True
         if layers and equal(total(layers, "QUANTITY"), rec["QUANTITY"]):
             places = set((text(r["SITEID"]), text(r["LOCATION"])) for r in layers)
             require(len(places) == 1,
                     "FIFO fragmentat pe locatii pentru SHIPRECEIPT %s." % rec["MATRECTRANSID"])
             from_site, from_loc = list(places)[0]
-            if from_site == site and from_loc == source:
-                do_balance = False
-            elif hold and from_loc == text(rec["TOSTORELOC"]) and from_site == text(rec["SITEID"]):
-                do_balance = True
-            else:
+            if not (from_site == site and from_loc == source) and not (
+                    hold and from_loc == text(rec["TOSTORELOC"]) and from_site == text(rec["SITEID"])):
                 require(from_loc == to_loc and from_site == to_site,
                         "FIFO %s nu este in destinatia receptiei." % layers[0]["INVLIFOFIFOCOSTID"])
         elif not layers:
@@ -827,7 +826,6 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
                 require(at_source,
                         "FIFO lipsa pentru SHIPRECEIPT %s iar activul %s nu e in sursa."
                         % (rec["MATRECTRANSID"], rot))
-                do_balance = False
             else:
                 require(False,
                         "FIFO destinatie lipsa sau incomplet pentru SHIPRECEIPT %s. Nu stergem un strat comun."
@@ -846,7 +844,7 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
                                             REFOBJECTID=origin_id))
         if rot:
             # Daca ASSET e deja in gestiunea sursa, nu il mai mutam (nu atinge
-            # alte tranzactii). FIFO/sold destinatie se intorc separat.
+            # alte tranzactii).
             at_source = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and
                          text(a["SITEID"]) == site and text(a["LOCATION"]) == source]
             if not at_source:
@@ -855,17 +853,8 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
                         "Activul %s nu este in destinatia %s." % (rot, to_loc))
                 plan["assets"].append(dict(ASSETNUM=rot, FROM_SITE=to_site, FROM_LOCATION=to_loc,
                                             SITEID=site, LOCATION=source))
-        if do_balance:
-            dest = balance_row(data, text(move["ITEMNUM"]), from_site, from_loc, text(data["header"]["ORGID"]))
-            add_balance(plan, dest, text(move["ITEMNUM"]), from_loc, from_site, number(move["QUANTITY"]).negate())
     if not apply_stock:
         return
-    for change in plan["balances"]:
-        if number(change["QUANTITY"]).signum() >= 0:
-            continue
-        row = [r for r in data["balances"] if ident(r, "INVBALANCESID") == change["ID"]][0]
-        require(number(row["CURBAL"]).add(number(change["QUANTITY"])).signum() >= 0,
-                "Sold destinatie insuficient pentru %s / %s." % (change["ITEMNUM"], change["LOCATION"]))
 
 
 def plan_full_return(data, plan, moves, lines, source, site):
@@ -1087,8 +1076,9 @@ def validate(data, ctx):
                 assettrans_delete=[], value=unicode(total(data["transfers"], "LINECOST")), split_map=split_map,
                 received=received, returned=bool(data["returns"]))
     plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, received)
+    # CURBAL sursa/destinatie: niciodata din CXCANTRAN — Check FIFO manual.
+    plan["balances"] = []
     if data["returns"]:
-        plan["balances"] = []
         plan_receipts(data, plan, moves, lines, source, site, apply_stock=False)
         plan_full_return(data, plan, moves, lines, source, site)
     elif received:
@@ -1116,7 +1106,7 @@ def audit_document(data, plan, restored, user, operation_id):
     payload = dict(marker=plan["marker"], version=VERSION, operation=operation_id, user=user,
         final_status="CANCELLED", fifo_rule="MUTARE_LOCATIE_SAU_RECONSTRUCTIE_SursaUnica",
         new_fifo=restored, before=before, restoration_plan=plan,
-        journal_followup="CXCURBAL istoric ramane in fluxul separat de recalculare.")
+        journal_followup="INVBALANCES.CURBAL aliniază manual cu Check FIFO pe sursa/destinatie.")
     document = ((old + "\n") if old else "") + plan["marker"] + "_BEGIN\n" + json_text(payload) + "\n" + plan["marker"] + "_END"
     require(len(document) < MAX_AUDIT, "Audit peste limita pentru aceasta operatie.")
     return document, language, choices
@@ -1314,18 +1304,17 @@ def summary(ctx, data, plan, executed):
     lines = [title, "Linii: %s; miscari: %s; expedieri: %s; FIFO noi: %s; FIFO mutate: %s; splituri: %s." %
              (len(data["lines"]), len(data["mtr"]), len(data["shipments"]), len(plan["restoration"]),
               len(plan.get("fifo_moves", [])), len(data["splits"]))]
-    detail = [r["ITEMNUM"] + "@" + r.get("LOCATION", "") + ": " + r["QUANTITY"] for r in plan["balances"]]
-    lines.append("Solduri: " + "; ".join(detail[:5]) + ("; ..." if len(detail) > 5 else ""))
+    lines.append("INVBALANCES.CURBAL: neschimbat aici; aliniază cu Check FIFO pe sursa si destinatie.")
     if plan.get("returned"):
-        receipt = "COMPLETE cu retur integral. Sold si FIFO raman; se sterg si SHIPRETURN."
+        receipt = "COMPLETE cu retur integral. FIFO raman; se sterg si SHIPRETURN."
     elif plan.get("received"):
-        receipt = "COMPLETE, FIFO mutat in sursa."
+        receipt = "COMPLETE, FIFO mutat in sursa daca inca indica MTR-urile bonului."
     else:
         receipt = "NONE, FIFO reconstruit."
     lines.append("Valoare: " + plan["value"] + ". Receptie: " + receipt)
     if executed:
         lines.extend(["Bon CANCELLED. INVUSELINE ramane; INVUSELINESPLIT a fost sters daca exista.",
-                      "CXCURBAL istoric ramane in fluxul separat de recalculare."])
+                      "Ruleaza Check FIFO pe sursa si destinatie pentru CURBAL/straturi."])
     else:
         lines.extend(["NUMAI CITIRE: nu s-au modificat date si nu s-au rezervat secvente.",
                       "La anulare se refac verificarile pe datele curente."])
@@ -1358,24 +1347,17 @@ def display_number(value):
 def confirmation_text(ctx, data, plan):
     h = data["header"]
     destination = sorted(set(text(r["TOSTORELOC"]) for r in data["lines"]))
-    units = dict((text(r["ITEMNUM"]), text(r.get("ISSUEUNIT")) or "")
-                 for r in data["inventories"] if text(r["LOCATION"]) == text(h["FROMSTORELOC"]))
     lines = ["CONFIRMA ANULAREA TRANSFERULUI", "Bon Maximo: %s / Site: %s" % (ctx["bon"], ctx["site"]),
              "Bon CFR: " + (text(h.get("CXBONCONSUM")) or "-"),
              "Din gestiune: " + text(h["FROMSTORELOC"]), "Catre: " + ", ".join(destination),
-             "Miscari de sold (plus = sursa, minus = destinatie):"]
-    if plan.get("returned"):
-        lines.append("Niciuna. Returul integral a readus deja cantitatea in sursa.")
-    for row in sorted(plan["balances"], key=lambda value: (value["ITEMNUM"], value.get("LOCATION", ""))):
-        unit = units.get(row["ITEMNUM"], "")
-        lines.append("%s @ %s: %s %s" % (row["ITEMNUM"], row.get("LOCATION", ""), display_number(row["QUANTITY"]), unit))
+             "INVBALANCES.CURBAL nu se modifica. Dupa anulare: Check FIFO pe sursa si destinatie."]
     lines.append("Valoare tranzactii: " + display_number(plan["value"]))
     if not equal(h["CXTOTALCOST"], plan["value"]):
         lines.append("Total afisat pe bon: " + display_number(h["CXTOTALCOST"]))
     if plan.get("returned"):
-        effect = "Se sterg SHIPTRANSFER, SHIPRECEIPT si SHIPRETURN. Soldul si FIFO raman."
+        effect = "Se sterg SHIPTRANSFER, SHIPRECEIPT si SHIPRETURN. FIFO raman."
     elif plan.get("received"):
-        effect = "Se sterg spliturile, expedierea si tranzactiile. FIFO din destinatie se muta in sursa."
+        effect = "Se sterg spliturile, expedierea si tranzactiile. FIFO legat de bon se muta in sursa."
     else:
         effect = "Se sterg spliturile, expedierea si tranzactiile. FIFO se reface in sursa."
     lines.extend(["Bonul va trece in CANCELLED. Liniile INVUSELINE raman.", effect,
