@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.9 - INVUSELINESPLIT: nu cerem egalitate de pret cu MATRECTRANS
+# VERSION:              3.0.10 - CXFOLOSINTA: redeschide sursa inchisa pe dest (CXFOLOSINTA)
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.9"
+VERSION = "3.0.10"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -354,6 +354,12 @@ def collect(db, ctx, lock=False, scope=None):
         "(CXREFMBOTO='MATRECTRANS' AND CXREFIDTO IN (" + mids + ")) OR "
         "(CXREFMBO='INVUSELINE' AND CXREFID IN (" + lids + ")) OR "
         "(CXREFMBOTO='INVUSELINE' AND CXREFIDTO IN (" + lids + "))")
+    # Sursa inchisa pe varful creat de transfer (CXREFMBOTO=CXFOLOSINTA), ca in CXCANBC.
+    dest_fol = [ident(r, "CXFOLOSINTAID") for r in data["folosinta"] if text(r.get("CXREFMBO")) == "MATRECTRANS"]
+    if dest_fol:
+        parents = db.query("SELECT * FROM CXFOLOSINTA WHERE CXREFMBOTO='CXFOLOSINTA' AND CXREFIDTO IN (" +
+                           ids(dest_fol) + ")")
+        data["folosinta"] = merge_rows(data["folosinta"], parents, "CXFOLOSINTAID")
     col = db.query("SELECT ATTRIBUTENAME FROM MAXATTRIBUTE WHERE OBJECTNAME='INVRESERVE' "
                    "AND ATTRIBUTENAME='INVUSELINEID' AND PERSISTENT=1")
     data["reservations"] = db.query("SELECT * FROM INVRESERVE WHERE INVUSELINEID IN (" + lids + ")") if col else []
@@ -606,18 +612,30 @@ def plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, rec
                 "Unitatea tranzactiei difera de unitatea inventarului pentru articolul " + item)
         add_balance(plan, balance_row(data, item, site, source, org), item, source, site, total(selected, "QUANTITY"))
     mids = set(moves)
+    known = (mids | set(ident(r, "MATRECTRANSID") for r in data["receipts"]) |
+             set(ident(r, "MATRECTRANSID") for r in data["returns"]) |
+             set(ident(r, "MATRECTRANSID") for r in data.get("holding") or []))
+    dest_fol = set()
+    for row in data["folosinta"]:
+        if text(row.get("CXREFMBO")) == "MATRECTRANS" and ident(row, "CXREFID") in known:
+            dest_fol.add(ident(row, "CXFOLOSINTAID"))
     for row in data["folosinta"]:
         ref_mbo, ref_to = text(row.get("CXREFMBO")), text(row.get("CXREFMBOTO"))
         if ref_mbo == "MATRECTRANS":
-            known = mids | set(ident(r, "MATRECTRANSID") for r in data["receipts"]) | set(ident(r, "MATRECTRANSID") for r in data["returns"])
             require(ident(row, "CXREFID") in known,
                     "CXFOLOSINTA %s nu apartine bonului." % row["CXFOLOSINTAID"])
             require(row.get("CXLADATA") is None and blank(row.get("CXREFMBOTO")) and blank(row.get("CXREFIDTO")),
                     "CXFOLOSINTA %s nu mai este varful lantului; anularea este blocata." % row["CXFOLOSINTAID"])
+            # Stergem doar varful creat de acest transfer, nu linia sursa a persoanei.
             plan["folosinta_delete"].append(row)
         elif ref_to == "MATRECTRANS":
             require(not blank(row.get("CXREFIDTO")) and ident(row, "CXREFIDTO") in set(ident(r, "MATRECTRANSID") for r in data["mtr"]),
                     "CXFOLOSINTA sursa %s nu este inchisa de acest bon." % row["CXFOLOSINTAID"])
+            plan["reopen"].append(row)
+        elif ref_to == "CXFOLOSINTA":
+            # Predare: sursa a fost inchisa pe varful dest (CXADDTOCXFOLOSINTA).
+            require(not blank(row.get("CXREFIDTO")) and ident(row, "CXREFIDTO") in dest_fol,
+                    "CXFOLOSINTA sursa %s nu indica varful acestui transfer." % row["CXFOLOSINTAID"])
             plan["reopen"].append(row)
         else:
             require(False, "CXFOLOSINTA %s are o legatura neacoperita." % row["CXFOLOSINTAID"])
