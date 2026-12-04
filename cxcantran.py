@@ -1,10 +1,13 @@
 #-------------------------------------------------------------
 # AUTOSCRIPT:            CXCANTRAN
-# DESCRIPTION:          Anulare transfer fara receptie, acelasi site.
-#                       Articole nerotative FIFO, fara bin/lot/condition.
+# DESCRIPTION:          Anulare transfer INVUSE.USETYPE=TRANSFER.
+#                       SHIPPED, cu sau fara receptie (NONE/COMPLETE).
+#                       Orice tip de locatie, orice site, rotativ sau nu.
+#                       FIFO destinatie: UPDATE LOCATION spre sursa (nu DELETE).
+#                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              2.2 - confirmare Da/Nu si reincarcare ecran
+# VERSION:              3.0 - receptii, rotative, CANCELLED, FIFO mutare locatie
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -27,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "2.2"
+VERSION = "3.0"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -239,8 +242,9 @@ def header_scope(header, ctx):
     require((ident(header, "INVUSEID"), text(header["INVUSENUM"]), text(header["SITEID"])) ==
             (ctx["id"], ctx["bon"], ctx["site"]), "Antetul nu corespunde bonului deschis.")
     require(text(header["STATUS"]) == "SHIPPED", "Bonul nu este SHIPPED; nu se restituie din nou cantitati.")
-    require(text(header["USETYPE"]) == "TRANSFER", "Aceasta actiune este pentru transferuri.")
-    require(text(header["RECEIPTS"]) == "NONE", "Exista receptii/retururi: ramura fara receptie nu se aplica.")
+    require(text(header["USETYPE"]) == "TRANSFER", "CXCANTRAN anuleaza numai INVUSE.USETYPE=TRANSFER.")
+    require(text(header["RECEIPTS"]) in ("NONE", "COMPLETE"),
+            "RECEIPTS=%s neacoperit. Sunt permise NONE sau COMPLETE." % text(header["RECEIPTS"]))
     require(not blank(header["FROMSTORELOC"]) and not blank(header["ORGID"]), "Antet fara gestiune sursa/organizatie.")
 
 
@@ -286,22 +290,30 @@ def collect(db, ctx, lock=False, scope=None):
         scope.update(mtr_ids=sorted(ident(r, "MATRECTRANSID") for r in data["mtr"]),
                      ship_ids=shipids, ship_nums=snums,
                      shipline_ids=sorted(ident(r, "SHIPMENTLINEID") for r in data["shiplines"]))
-        for r in data["mtr"]:
-            require(text(r["ISSUETYPE"]) == "SHIPTRANSFER" and ident(r, "INVUSEID") == ctx["id"],
-                    "Exista receptie, retur, anulare sau o miscare a altui bon (MTR %s)." % r["MATRECTRANSID"])
-        require(all(text(r.get("SITEID")) == ctx["site"] and text(r.get("FROMSITEID")) == ctx["site"]
-                    for r in data["mtr"]) and
-                all(text(r.get("TOSITEID")) in (None, "", ctx["site"]) for r in data["lines"]),
-                "Ruta intre site-uri diferite; versiunea curenta acopera numai acelasi site.")
+        transfers = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPTRANSFER"]
+        receipts_rows = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRECEIPT"]
+        require(transfers and len(transfers) + len(receipts_rows) == len(data["mtr"]),
+                "Exista alt tip decat SHIPTRANSFER/SHIPRECEIPT sau nu exista expediere.")
+        require(all(ident(r, "INVUSEID") == ctx["id"] for r in data["mtr"]),
+                "Exista o miscare MATRECTRANS a altui bon.")
+        require(all(text(r.get("FROMSITEID")) == ctx["site"] for r in data["mtr"]),
+                "FROMSITEID difera de site-ul bonului.")
+        if text(h["RECEIPTS"]) == "NONE":
+            require(not receipts_rows, "RECEIPTS=NONE dar exista SHIPRECEIPT.")
+        else:
+            require(len(receipts_rows) == len(transfers),
+                    "RECEIPTS=COMPLETE dar SHIPRECEIPT (%s) difera de SHIPTRANSFER (%s)."
+                    % (len(receipts_rows), len(transfers)))
         require(all(not blank(r.get("ACTUALDATE")) and not blank(r.get("TRANSDATE")) for r in data["mtr"]),
                 "O miscare nu are data documentului/postarii.")
         itemsets = set(text(r["ITEMSETID"]) for r in data["lines"])
         require(len(itemsets) == 1 and None not in itemsets, "Document cu ITEMSET lipsa sau multiplu.")
         combinations = set()
         for line in data["lines"]:
-            for loc in (line["FROMSTORELOC"], line["TOSTORELOC"]):
-                require(not blank(loc), "Linie fara ruta completa.")
-                combinations.add((text(line["ITEMNUM"]), text(line["ITEMSETID"]), ctx["site"], text(loc)))
+            require(not blank(line["FROMSTORELOC"]) and not blank(line["TOSTORELOC"]), "Linie fara ruta completa.")
+            to_site = text(line.get("TOSITEID")) or ctx["site"]
+            combinations.add((text(line["ITEMNUM"]), text(line["ITEMSETID"]), ctx["site"], text(line["FROMSTORELOC"])))
+            combinations.add((text(line["ITEMNUM"]), text(line["ITEMSETID"]), to_site, text(line["TOSTORELOC"])))
         scope.update(itemset=list(itemsets)[0], items=sorted(set(text(r["ITEMNUM"]) for r in data["lines"])),
                      combinations=sorted(combinations),
                      cost_pairs=sorted(set((text(r["ITEMNUM"]), unicode(number(r["UNITCOST"]))) for r in data["mtr"])),
@@ -342,9 +354,25 @@ def collect(db, ctx, lock=False, scope=None):
     data["fifo"] = db.query(locked("SELECT * FROM INVLIFOFIFOCOST WHERE " + loc_sql +
         " OR (REFOBJECT='MATRECTRANS' AND REFOBJECTID IN (" + mids + ")) "
         "OR (REFOBJECT='INVUSELINE' AND REFOBJECTID IN (" + lids + "))", lock), loc_values)
-    locations = sorted(set(c[3] for c in scope["combinations"]))
-    data["locations"] = db.query("SELECT * FROM LOCATIONS WHERE SITEID=? AND LOCATION IN (" +
-        ",".join("?" for _ in locations) + ")", (ctx["site"],) + tuple(locations))
+    loc_pairs = sorted(set((c[2], c[3]) for c in scope["combinations"]))
+    loc_parts, loc_values = [], []
+    for loc_site, loc_name in loc_pairs:
+        loc_parts.append("(SITEID=? AND LOCATION=?)")
+        loc_values.extend((loc_site, loc_name))
+    data["locations"] = db.query("SELECT * FROM LOCATIONS WHERE " + " OR ".join(loc_parts), tuple(loc_values))
+    data["transfers"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPTRANSFER"]
+    data["receipts"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRECEIPT"]
+    rot_names = sorted(set(text(r.get("ROTASSETNUM")) for r in data["mtr"] if not blank(r.get("ROTASSETNUM"))))
+    rot_sites = sorted(set([ctx["site"]] + [text(r.get("SITEID")) or ctx["site"] for r in data["mtr"]] +
+                           [text(r.get("TOSITEID")) or ctx["site"] for r in data["lines"]]))
+    if rot_names:
+        data["assets"] = db.query("SELECT * FROM ASSET WHERE ASSETNUM IN (" + ",".join("?" for _ in rot_names) +
+            ") AND SITEID IN (" + ",".join("?" for _ in rot_sites) + ")", tuple(rot_names) + tuple(rot_sites))
+        data["asset_history"] = db.query("SELECT ASSETTRANSID, ASSETNUM, SITEID, FROMLOC, TOLOC, TRANSTYPE, MATRECTRANSID "
+            "FROM ASSETTRANS WHERE ASSETNUM IN (" + ",".join("?" for _ in rot_names) + ")", tuple(rot_names))
+    else:
+        data["assets"] = []
+        data["asset_history"] = []
     cost_tests = " OR ".join("(ITEMNUM=? AND UNITCOST=?)" for _ in scope["cost_pairs"])
     cost_values = tuple(v for item, price in scope["cost_pairs"] for v in (item, number(price)))
     data["proof_mtr"] = db.query(locked("SELECT * FROM MATRECTRANS WHERE ITEMSETID=? AND SITEID=? AND TOSTORELOC=? "
@@ -379,7 +407,7 @@ def collect(db, ctx, lock=False, scope=None):
 
 def match_splits(data):
     splits = rowmap(data["splits"], "INVUSELINESPLITID")
-    moves = rowmap(data["mtr"], "MATRECTRANSID")
+    moves = rowmap(data["transfers"], "MATRECTRANSID")
     candidates = {}
     for mid, row in moves.items():
         choices = []
@@ -428,7 +456,7 @@ def match_shipments(data, split_map):
         groups[key] = dict(row=sl, moves=[])
     require(set(ident(g["row"], "SHIPMENTID") for g in groups.values()) == set(shipments),
             "Exista antet de expediere fara linii.")
-    for row in data["mtr"]:
+    for row in data["transfers"]:
         mid, lid = ident(row, "MATRECTRANSID"), ident(row, "INVUSELINEID")
         eligible = [key for key in groups if key[1] == lid]
         if not blank(row.get("SHIPMENTNUM")):
@@ -455,7 +483,7 @@ def resolve_origins(data, plan):
     h, scope = data["header"], data["scope"]
     proof_headers = rowmap(data["proof_headers"], "INVUSEID")
     allocations = {}
-    for move in data["mtr"]:
+    for move in data["transfers"]:
         mid, item, price = ident(move, "MATRECTRANSID"), text(move["ITEMNUM"]), move["UNITCOST"]
         require(not blank(move.get("ACTUALDATE")) and not blank(move.get("TRANSDATE")),
                 "Data documentului/postarii lipseste pentru MTR %s." % mid)
@@ -526,38 +554,151 @@ def resolve_origins(data, plan):
                 "Restituirea plus straturile ramase depasesc intrarea/INITIAL identificat: %s/%s." % key)
 
 
+def balance_row(data, item, loc_site, location, org):
+    rows = [r for r in data["balances"] if text(r["ITEMNUM"]) == item and text(r["SITEID"]) == loc_site and text(r["LOCATION"]) == location]
+    require(len(rows) == 1 and text(rows[0]["ORGID"]) == org and all(blank(rows[0].get(k)) for k in ("BINNUM", "LOTNUM", "CONDITIONCODE")) and
+            equal(rows[0].get("STAGEDCURBAL") or "0", "0") and equal(rows[0].get("STAGINGBIN") or "0", "0"),
+            "Sold lipsa/multiplu sau cu bin/lot/condition/staging pentru %s / %s." % (item, location))
+    return rows[0]
+
+
+def add_balance(plan, row, item, location, loc_site, delta):
+    bid = ident(row, "INVBALANCESID")
+    for existing in plan["balances"]:
+        if existing["ID"] == bid:
+            existing["QUANTITY"] = unicode(number(existing["QUANTITY"]).add(number(delta)))
+            return
+    plan["balances"].append(dict(ID=bid, ITEMNUM=item, LOCATION=location, SITEID=loc_site, QUANTITY=unicode(delta)))
+
+
+def plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, received):
+    scope = data["scope"]
+    for item in scope["items"]:
+        inv = [r for r in data["inventories"] if text(r["ITEMNUM"]) == item and text(r["LOCATION"]) == source and text(r["SITEID"]) == site]
+        require(len(inv) == 1 and text(inv[0]["COSTTYPE"]) == "FIFO" and text(inv[0]["STATUS"]) == "ACTIVE" and text(inv[0]["ORGID"]) == org,
+                "Inventarul sursa nu este FIFO activ pentru articolul " + item)
+        require(blank(inv[0].get("CONSIGNMENT")) or equal(inv[0]["CONSIGNMENT"], "0"), "Inventar in consignatie neacoperit.")
+        selected = [r for r in moves.values() if text(r["ITEMNUM"]) == item]
+        require(all(text(r["RECEIVEDUNIT"]) == text(inv[0].get("ISSUEUNIT")) for r in selected),
+                "Unitatea tranzactiei difera de unitatea inventarului pentru articolul " + item)
+        add_balance(plan, balance_row(data, item, site, source, org), item, source, site, total(selected, "QUANTITY"))
+    mids = set(moves)
+    for row in data["folosinta"]:
+        ref_mbo, ref_to = text(row.get("CXREFMBO")), text(row.get("CXREFMBOTO"))
+        if ref_mbo == "MATRECTRANS":
+            require(ident(row, "CXREFID") in mids or ident(row, "CXREFID") in set(ident(r, "MATRECTRANSID") for r in data["receipts"]),
+                    "CXFOLOSINTA %s nu apartine bonului." % row["CXFOLOSINTAID"])
+            require(row.get("CXLADATA") is None and blank(row.get("CXREFMBOTO")) and blank(row.get("CXREFIDTO")),
+                    "CXFOLOSINTA %s nu mai este varful lantului; anularea este blocata." % row["CXFOLOSINTAID"])
+            plan["folosinta_delete"].append(row)
+        elif ref_to == "MATRECTRANS":
+            require(not blank(row.get("CXREFIDTO")) and ident(row, "CXREFIDTO") in set(ident(r, "MATRECTRANSID") for r in data["mtr"]),
+                    "CXFOLOSINTA sursa %s nu este inchisa de acest bon." % row["CXFOLOSINTAID"])
+            plan["reopen"].append(row)
+        else:
+            require(False, "CXFOLOSINTA %s are o legatura neacoperita." % row["CXFOLOSINTAID"])
+    for row in data["assettrans"]:
+        require(not blank(row.get("MATRECTRANSID")) and ident(row, "MATRECTRANSID") in set(ident(r, "MATRECTRANSID") for r in data["mtr"]),
+                "ASSETTRANS %s nu apartine bonului." % row["ASSETTRANSID"])
+        later = [r for r in data["asset_history"] if text(r["ASSETNUM"]) == text(row["ASSETNUM"]) and ident(r, "ASSETTRANSID") > ident(row, "ASSETTRANSID")]
+        require(not later, "Activul %s are miscari dupa acest bon." % row["ASSETNUM"])
+        plan["assettrans_delete"].append(row)
+    if not received:
+        for move in moves.values():
+            rot = text(move.get("ROTASSETNUM"))
+            if not rot:
+                continue
+            require(equal(move["QUANTITY"], "1"), "Rotativul %s nu are qty=1." % rot)
+            hits = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and text(a["SITEID"]) == site]
+            require(len(hits) == 1, "Activul %s lipseste in site-ul %s." % (rot, site))
+            if text(hits[0]["LOCATION"]) != source:
+                plan["assets"].append(dict(ASSETNUM=rot, FROM_SITE=site, FROM_LOCATION=text(hits[0]["LOCATION"]),
+                                            SITEID=site, LOCATION=source))
+
+
+def plan_receipts(data, plan, moves, lines, source, site):
+    by_transfer = {}
+    for rec in data["receipts"]:
+        require(not blank(rec.get("RECEIPTREF")), "SHIPRECEIPT fara RECEIPTREF: %s." % rec["MATRECTRANSID"])
+        by_transfer.setdefault(ident(rec, "RECEIPTREF"), []).append(rec)
+    require(set(by_transfer) == set(moves), "SHIPRECEIPT nu acopera exact expedierile bonului.")
+    for mid, move in moves.items():
+        pair = by_transfer[mid]
+        require(len(pair) == 1, "Mai multe SHIPRECEIPT pentru SHIPTRANSFER %s." % mid)
+        rec = pair[0]
+        line = lines[ident(move, "INVUSELINEID")]
+        to_site = text(line.get("TOSITEID")) or site
+        to_loc = text(line["TOSTORELOC"])
+        require(text(rec["ITEMNUM"]) == text(move["ITEMNUM"]) and equal(rec["QUANTITY"], move["QUANTITY"]) and
+                equal(rec["UNITCOST"], move["UNITCOST"]) and text(rec["FROMSTORELOC"]) == source and
+                text(rec["TOSTORELOC"]) == to_loc and text(rec["SITEID"]) == to_site,
+                "SHIPRECEIPT %s nu corespunde expedierii %s." % (rec["MATRECTRANSID"], mid))
+        related = [r for r in data["journal"] if ident(r, "CXREFID") == ident(rec, "MATRECTRANSID")]
+        require(len(related) == 1 and text(related[0]["CXREF"]) == "SHIPRECEIPT" and text(related[0]["LOCATION"]) == to_loc and
+                text(related[0]["SITEID"]) == to_site and equal(related[0]["CXQTY"], rec["QUANTITY"]),
+                "Jurnalul SHIPRECEIPT nu corespunde pentru %s." % rec["MATRECTRANSID"])
+        layers = [r for r in data["fifo"] if text(r.get("REFOBJECT")) == "MATRECTRANS" and not blank(r.get("REFOBJECTID")) and
+                  ident(r, "REFOBJECTID") == ident(rec, "MATRECTRANSID")]
+        require(layers and equal(total(layers, "QUANTITY"), rec["QUANTITY"]),
+                "FIFO destinatie lipsa sau incomplet pentru SHIPRECEIPT %s. Nu stergem un strat comun." % rec["MATRECTRANSID"])
+        rot = text(move.get("ROTASSETNUM")) or text(rec.get("ROTASSETNUM"))
+        if rot:
+            require(equal(rec["QUANTITY"], "1") and len(layers) == 1, "Rotativul %s nu are un singur FIFO qty=1." % rot)
+        for layer in layers:
+            require(text(layer["LOCATION"]) == to_loc and text(layer["SITEID"]) == to_site,
+                    "FIFO %s nu este in destinatia receptiei." % layer["INVLIFOFIFOCOSTID"])
+            plan["fifo_moves"].append(dict(ID=ident(layer, "INVLIFOFIFOCOSTID"), ROWSTAMP=layer["ROWSTAMP"],
+                                            LOCATION=source, SITEID=site, FROM_LOCATION=to_loc, FROM_SITE=to_site))
+        if rot:
+            hits = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and text(a["SITEID"]) == to_site]
+            require(len(hits) == 1 and text(hits[0]["LOCATION"]) == to_loc, "Activul %s nu este in destinatia %s." % (rot, to_loc))
+            plan["assets"].append(dict(ASSETNUM=rot, FROM_SITE=to_site, FROM_LOCATION=to_loc, SITEID=site, LOCATION=source))
+        dest = balance_row(data, text(move["ITEMNUM"]), to_site, to_loc, text(data["header"]["ORGID"]))
+        add_balance(plan, dest, text(move["ITEMNUM"]), to_loc, to_site, number(move["QUANTITY"]).negate())
+    for change in plan["balances"]:
+        if number(change["QUANTITY"]).signum() >= 0:
+            continue
+        row = [r for r in data["balances"] if ident(r, "INVBALANCESID") == change["ID"]][0]
+        require(number(row["CURBAL"]).add(number(change["QUANTITY"])).signum() >= 0,
+                "Sold destinatie insuficient pentru %s / %s." % (change["ITEMNUM"], change["LOCATION"]))
+
+
 def validate(data, ctx):
     h, scope = data["header"], data["scope"]
     header_scope(h, ctx)
     lines = rowmap(data["lines"], "INVUSELINEID")
-    moves = rowmap(data["mtr"], "MATRECTRANSID")
+    moves = rowmap(data["transfers"], "MATRECTRANSID")
     require(bool(lines) and bool(moves), "Document fara linii/miscari.")
-    for key in ("matuse", "assettrans", "invtrans", "folosinta", "reservations", "workflow", "line_links"):
+    for key in ("matuse", "invtrans", "reservations", "workflow", "line_links"):
         require(not data[key], "Anulare blocata: dependente in " + key + ".")
     source, site, org = text(h["FROMSTORELOC"]), text(h["SITEID"]), text(h["ORGID"])
-    locations = dict((text(r["LOCATION"]), r) for r in data["locations"])
-    require(len(locations) == len(set(c[3] for c in scope["combinations"])), "Locatie sursa/destinatie lipsa sau duplicata.")
-    for loc in locations.values():
-        require(text(loc["TYPE"]) == "STOREROOM" and text(loc["ORGID"]) == org and
-                text(loc["STATUS"]) == "OPERATING" and (blank(loc.get("DISABLED")) or equal(loc["DISABLED"], "0")),
-                "Sunt acoperite numai gestiunile STOREROOM active, din aceeasi organizatie/site.")
+    received = text(h["RECEIPTS"]) == "COMPLETE"
+    locations = dict(((text(r["SITEID"]), text(r["LOCATION"])), r) for r in data["locations"])
+    require(len(locations) == len(set((c[2], c[3]) for c in scope["combinations"])),
+            "Locatie sursa/destinatie lipsa sau duplicata.")
     require(set(text(r["ITEMNUM"]) for r in data["items"]) == set(scope["items"]) and
-            len(data["items"]) == len(scope["items"]) and all(equal(r["ROTATING"], "0") for r in data["items"]),
-            "Articol lipsa/duplicat sau rotativ; ramura curenta este pentru nerotative.")
+            len(data["items"]) == len(scope["items"]), "Articol lipsa sau duplicat.")
+    line_sites = set(text(r.get("TOSITEID")) or site for r in data["lines"])
     for sl in data["shipments"]:
         require(text(sl["INVUSENUM"]) == ctx["bon"] and text(sl["FROMSITEID"]) == site and
-                text(sl["SITEID"]) == site and text(sl["ORGID"]) == org and text(sl["STATUS"]) == "NEW",
+                text(sl["SITEID"]) in line_sites | set([site]) and text(sl["ORGID"]) == org and
+                text(sl["STATUS"]) in ("NEW", "COMP", "COMPLETE"),
                 "Expediere cu identitate, site sau status neacoperit.")
     for lid, line in lines.items():
         require(text(line["INVUSENUM"]) == ctx["bon"] and text(line["SITEID"]) == site and
                 text(line["ITEMSETID"]) == scope["itemset"] and text(line["USETYPE"]) == "TRANSFER" and
                 text(line["FROMSTORELOC"]) == source and text(line["TOSTORELOC"]) != source and
-                text(line.get("TOSITEID")) in (None, "", site) and number(line["QUANTITY"]).signum() > 0,
+                number(line["QUANTITY"]).signum() > 0,
                 "Ruta/tip/cantitate neacoperita pe linia %s." % lid)
-        require(all(blank(line.get(k)) for k in ("ROTASSETNUM", "REQUESTNUM", "FROMBIN", "FROMLOT", "FROMCONDITIONCODE")),
-                "Linia %s are activ, rezervare sau bin/lot/condition neacoperit." % lid)
-        require(all(blank(line.get(k)) or equal(line[k], "0") for k in ("RECEIVEDQTY", "RETURNEDQTY")),
-                "Linia %s are receptii/retururi." % lid)
+        require(all(blank(line.get(k)) for k in ("REQUESTNUM", "FROMBIN", "FROMLOT", "FROMCONDITIONCODE")),
+                "Linia %s are rezervare sau bin/lot/condition neacoperit." % lid)
+        if received:
+            require(equal(line.get("RECEIVEDQTY") or "0", line["QUANTITY"]) and
+                    (blank(line.get("RETURNEDQTY")) or equal(line["RETURNEDQTY"], "0")),
+                    "Linia %s nu este integral receptionata sau are retur." % lid)
+        else:
+            require(all(blank(line.get(k)) or equal(line[k], "0") for k in ("RECEIVEDQTY", "RETURNEDQTY")),
+                    "Linia %s are receptii/retururi." % lid)
         selected = [r for r in moves.values() if ident(r, "INVUSELINEID") == lid]
         require(selected and equal(total(selected, "QUANTITY"), line["QUANTITY"]), "Cantitate linie/expedieri diferita: %s." % lid)
     scale_rows = data["columns"]
@@ -574,8 +715,8 @@ def validate(data, ctx):
                 text(move["FROMSTORELOC"]) == source and text(move["TOSTORELOC"]) == text(line["TOSTORELOC"]) and
                 number(move["QUANTITY"]).signum() > 0 and number(move["UNITCOST"]).signum() >= 0,
                 "MTR %s nu este o expediere pozitiva conforma rutei bonului." % mid)
-        require(all(blank(move.get(k)) for k in ("FROMBIN", "FROMLOT", "FROMCONDITIONCODE", "ROTASSETNUM")),
-                "MTR %s are dimensiuni/activ neacoperit." % mid)
+        require(all(blank(move.get(k)) for k in ("FROMBIN", "FROMLOT", "FROMCONDITIONCODE")),
+                "MTR %s are bin/lot/condition neacoperit." % mid)
         require(blank(move.get("CONSIGNMENT")) or equal(move["CONSIGNMENT"], "0"), "Consignatia nu este acoperita.")
         require(blank(move.get("CXSENTEBS")) or equal(move["CXSENTEBS"], "0"), "MTR %s este trimis catre EBS." % mid)
         require(equal(move["CONVERSION"], "1") and not blank(move["RECEIVEDUNIT"]) and
@@ -586,13 +727,14 @@ def validate(data, ctx):
     for split in data["splits"]:
         require(ident(split, "INVUSELINEID") in lines and text(split["INVUSENUM"]) == ctx["bon"] and
                 text(split["SITEID"]) == site and text(split["ORGID"]) == org and all(blank(split.get(k)) for k in
-                ("FROMBIN", "FROMLOT", "FROMCONDITIONCODE", "ROTASSETNUM")) and
+                ("FROMBIN", "FROMLOT", "FROMCONDITIONCODE")) and
                 (blank(split.get("RETURNQTY")) or equal(split["RETURNQTY"], "0")), "Split cu efecte/dimensiuni neacoperite.")
     split_map = match_splits(data)
     groups = match_shipments(data, split_map)
     for group in groups.values():
         row, line = group["row"], lines[ident(group["row"], "INVUSELINEID")]
-        require(text(row["SITEID"]) == site and text(row["FROMSITEID"]) == site and text(row["ORGID"]) == org and
+        to_site = text(line.get("TOSITEID")) or site
+        require(text(row["SITEID"]) in (site, to_site) and text(row["FROMSITEID"]) == site and text(row["ORGID"]) == org and
                 text(row["FROMSTORELOC"]) == source and text(row["TOSTORELOC"]) == text(line["TOSTORELOC"]) and
                 text(row["ITEMNUM"]) == text(line["ITEMNUM"]) and text(row["ITEMSETID"]) == scope["itemset"] and
                 blank(row.get("RECTRANSID")), "Linie de expediere cu ruta/articol/receptie neconforma.")
@@ -605,27 +747,20 @@ def validate(data, ctx):
                     equal(row["UNITCOST"], move["UNITCOST"]) and
                     number(row["CXQTY"]).add(number(move["QUANTITY"])).signum() == 0,
                     "Jurnal neconform MTR %s; nu corectam aici alte diferente de pret." % mid)
-    require(not [r for r in data["fifo"] if
-        (text(r.get("REFOBJECT")) == "MATRECTRANS" and not blank(r.get("REFOBJECTID")) and ident(r, "REFOBJECTID") in moves) or
-        (text(r.get("REFOBJECT")) == "INVUSELINE" and not blank(r.get("REFOBJECTID")) and ident(r, "REFOBJECTID") in lines)],
-        "Exista straturi FIFO legate de expedierile de anulat; structura necesita clarificare.")
-    plan = dict(restoration=[], balances=[], value=unicode(total(data["mtr"], "LINECOST")), split_map=split_map)
-    for item in scope["items"]:
-        inv = [r for r in data["inventories"] if text(r["ITEMNUM"]) == item and text(r["LOCATION"]) == source]
-        require(len(inv) == 1 and text(inv[0]["COSTTYPE"]) == "FIFO" and text(inv[0]["STATUS"]) == "ACTIVE" and text(inv[0]["ORGID"]) == org,
-                "Inventarul sursa nu este FIFO activ pentru articolul " + item)
-        require(blank(inv[0].get("CONSIGNMENT")) or equal(inv[0]["CONSIGNMENT"], "0"), "Inventar in consignatie neacoperit.")
-        selected = [r for r in moves.values() if text(r["ITEMNUM"]) == item]
-        require(all(text(r["RECEIVEDUNIT"]) == text(inv[0].get("ISSUEUNIT")) for r in selected),
-                "Unitatea tranzactiei difera de unitatea inventarului pentru articolul " + item)
-        balances = [r for r in data["balances"] if text(r["ITEMNUM"]) == item and text(r["LOCATION"]) == source]
-        require(len(balances) == 1 and text(balances[0]["ORGID"]) == org and all(blank(balances[0].get(k)) for k in ("BINNUM", "LOTNUM", "CONDITIONCODE")) and
-                equal(balances[0].get("STAGEDCURBAL") or "0", "0") and equal(balances[0].get("STAGINGBIN") or "0", "0"),
-                "Sold sursa lipsa/multiplu sau cu bin/lot/condition/staging pentru articolul " + item)
-        plan["balances"].append(dict(ID=ident(balances[0], "INVBALANCESID"), ITEMNUM=item,
-                                      QUANTITY=unicode(total(selected, "QUANTITY"))))
-    resolve_origins(data, plan)
-    plan["marker"] = "CXCANTRAN_NR_%s_%s_%s_%s_V2" % (ctx["id"], min(moves), max(moves), len(moves))
+    if not received:
+        require(not [r for r in data["fifo"] if
+            (text(r.get("REFOBJECT")) == "MATRECTRANS" and not blank(r.get("REFOBJECTID")) and ident(r, "REFOBJECTID") in moves) or
+            (text(r.get("REFOBJECT")) == "INVUSELINE" and not blank(r.get("REFOBJECTID")) and ident(r, "REFOBJECTID") in lines)],
+            "Exista straturi FIFO legate de expedierile de anulat; structura necesita clarificare.")
+    plan = dict(restoration=[], balances=[], fifo_moves=[], assets=[], reopen=[], folosinta_delete=[],
+                assettrans_delete=[], value=unicode(total(data["transfers"], "LINECOST")), split_map=split_map,
+                received=received)
+    plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, received)
+    if received:
+        plan_receipts(data, plan, moves, lines, source, site)
+    else:
+        resolve_origins(data, plan)
+    plan["marker"] = "CXCANTRAN_%s_%s_%s_%s_V3" % (ctx["id"], min(moves), max(moves), len(moves))
     require(not any(plan["marker"] in (r.get("LDTEXT") or "") for r in data["header_ld"]),
             "Aceasta operatie are deja audit; nu repetam restituirea.")
     return plan
@@ -643,7 +778,7 @@ def audit_document(data, plan, restored, user, operation_id):
     before = dict(data)
     before["header_ld"] = [dict((k, v) for k, v in r.items() if k != "LDTEXT") for r in data["header_ld"]]
     payload = dict(marker=plan["marker"], version=VERSION, operation=operation_id, user=user,
-        final_status="ENTERED", fifo_rule="DATE_INTRARE_SAU_INITIAL_SursaUnica",
+        final_status="CANCELLED", fifo_rule="MUTARE_LOCATIE_SAU_RECONSTRUCTIE_SursaUnica",
         new_fifo=restored, before=before, restoration_plan=plan,
         journal_followup="CXCURBAL istoric ramane in fluxul separat de recalculare.")
     document = ((old + "\n") if old else "") + plan["marker"] + "_BEGIN\n" + json_text(payload) + "\n" + plan["marker"] + "_END"
@@ -652,13 +787,20 @@ def audit_document(data, plan, restored, user, operation_id):
 
 
 def status_memo(operation_id):
-    value = "CXCANTRAN " + VERSION + "; op=" + operation_id + "; ENTERED"
+    value = "CXCANTRAN " + VERSION + "; op=" + operation_id + "; CANCELLED"
     require(len(value) <= 50, "Nota de status depaseste limita MEMO(50).")
     return value
 
 
 def apply(db, ctx, data, plan, user, operation_id):
     restored = []
+    for move in plan.get("fifo_moves", []):
+        db.write("UPDATE INVLIFOFIFOCOST SET LOCATION=?, SITEID=? WHERE INVLIFOFIFOCOSTID=? "
+                 "AND LOCATION=? AND SITEID=? AND ROWSTAMP=?",
+                 (move["LOCATION"], move["SITEID"], move["ID"], move["FROM_LOCATION"], move["FROM_SITE"], number(move["ROWSTAMP"])), 1)
+    for asset in plan.get("assets", []):
+        db.write("UPDATE ASSET SET LOCATION=?, SITEID=? WHERE ASSETNUM=? AND SITEID=? AND LOCATION=?",
+                 (asset["LOCATION"], asset["SITEID"], asset["ASSETNUM"], asset["FROM_SITE"], asset["FROM_LOCATION"]), 1)
     for row in plan["restoration"]:
         new_id = db.next_id("INVLIFOFIFOCOSTSEQ")
         db.write("INSERT INTO INVLIFOFIFOCOST (INVLIFOFIFOCOSTID, ORGID, ITEMNUM, ITEMSETID, SITEID, "
@@ -670,8 +812,8 @@ def apply(db, ctx, data, plan, user, operation_id):
         restored.append(dict(ID=new_id, RESTORATION=row))
     for change in plan["balances"]:
         row = rowmap(data["balances"], "INVBALANCESID")[change["ID"]]
-        db.write("UPDATE INVBALANCES SET CURBAL=CURBAL+? WHERE INVBALANCESID=? AND ROWSTAMP=?",
-                 (number(change["QUANTITY"]), change["ID"], number(row["ROWSTAMP"])), 1)
+        db.write("UPDATE INVBALANCES SET CURBAL=CURBAL+? WHERE INVBALANCESID=? AND ROWSTAMP=? AND CURBAL+?>=0",
+                 (number(change["QUANTITY"]), change["ID"], number(row["ROWSTAMP"]), number(change["QUANTITY"])), 1)
     document, language, choices = audit_document(data, plan, restored, user, operation_id)
     if choices:
         db.write("UPDATE LONGDESCRIPTION SET LDTEXT=? WHERE LONGDESCRIPTIONID=? AND ROWSTAMP=?",
@@ -680,21 +822,24 @@ def apply(db, ctx, data, plan, user, operation_id):
         db.write("INSERT INTO LONGDESCRIPTION (LONGDESCRIPTIONID, LDKEY, LDOWNERTABLE, LDOWNERCOL, LDTEXT, LANGCODE, CONTENTUID) "
             "VALUES (?,?,'INVUSE','DESCRIPTION',?,?,HEX(GENERATE_UNIQUE()))",
             (db.next_id("LONGDESCRIPTIONSEQ"), ctx["id"], document, language), 1)
+    for row in plan.get("reopen", []):
+        db.write("UPDATE CXFOLOSINTA SET CXLADATA=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL "
+                 "WHERE CXFOLOSINTAID=? AND ROWSTAMP=?", (ident(row, "CXFOLOSINTAID"), number(row["ROWSTAMP"])), 1)
     for table, key, rows in (
+        ("CXFOLOSINTA", "CXFOLOSINTAID", plan.get("folosinta_delete", [])),
+        ("ASSETTRANS", "ASSETTRANSID", plan.get("assettrans_delete", [])),
         ("LONGDESCRIPTION", "LONGDESCRIPTIONID", data["child_ld"]),
         ("SHIPMENTLINE", "SHIPMENTLINEID", data["shiplines"]),
         ("SHIPMENT", "SHIPMENTID", data["shipments"]),
         ("CXSTOCURI", "CXSTOCURIID", data["journal"]),
         ("MATRECTRANS", "MATRECTRANSID", data["mtr"]),
-        ("INVUSELINESPLIT", "INVUSELINESPLITID", data["splits"]),
-        ("INVUSELINE", "INVUSELINEID", data["lines"])):
+        ("INVUSELINESPLIT", "INVUSELINESPLITID", data["splits"])):
         db.delete_rows(table, key, rows)
     db.write("INSERT INTO INVUSESTATUS (INVUSESTATUSID, INVUSENUM, SITEID, ORGID, STATUS, CHANGEBY, CHANGEDATE, MEMO) "
-        "VALUES (?,?,?,?,'ENTERED',?,CURRENT TIMESTAMP,?)",
+        "VALUES (?,?,?,?,'CANCELLED',?,CURRENT TIMESTAMP,?)",
         (db.next_id("INVUSESTATUSSEQ"), ctx["bon"], ctx["site"], data["header"]["ORGID"], user, status_memo(operation_id)), 1)
-    db.write("UPDATE INVUSE SET STATUS='ENTERED', STATUSDATE=CURRENT TIMESTAMP, CHANGEBY=?, CHANGEDATE=CURRENT TIMESTAMP, "
-        "RECEIPTS='NONE', SHIPMENTDATE=NULL, CXTOTALCOST=0, HASLD=1 WHERE INVUSEID=? "
-        "AND STATUS='SHIPPED' AND RECEIPTS='NONE' AND ROWSTAMP=?",
+    db.write("UPDATE INVUSE SET STATUS='CANCELLED', STATUSDATE=CURRENT TIMESTAMP, CHANGEBY=?, CHANGEDATE=CURRENT TIMESTAMP, "
+        "HASLD=1 WHERE INVUSEID=? AND STATUS='SHIPPED' AND ROWSTAMP=?",
         (user, ctx["id"], number(data["header"]["ROWSTAMP"])), 1)
     return restored
 
@@ -729,9 +874,9 @@ def preflight(db, ctx, data, plan, user, operation_id):
 def verify(db, ctx, before, plan, restored):
     after = collect(db, ctx, lock=True, scope=before["scope"])
     h = after["header"]
-    require(text(h["STATUS"]) == "ENTERED" and text(h["RECEIPTS"]) == "NONE" and
-            blank(h["SHIPMENTDATE"]) and equal(h["CXTOTALCOST"], "0"), "Control final antet esuat.")
-    for key in ("lines", "splits", "mtr", "shipments", "shiplines", "journal", "child_ld", "matuse",
+    require(text(h["STATUS"]) == "CANCELLED", "Control final antet esuat: statusul nu este CANCELLED.")
+    same_rows(before["lines"], after["lines"], "INVUSELINEID")
+    for key in ("splits", "mtr", "shipments", "shiplines", "journal", "child_ld", "matuse",
                 "assettrans", "invtrans", "folosinta", "reservations", "workflow", "line_links"):
         require(not after[key], "Efecte reziduale in " + key + "; se revine integral.")
     for table, key in (("inventories", "INVENTORYID"), ("locations", "LOCATIONSID"),
@@ -746,7 +891,15 @@ def verify(db, ctx, before, plan, restored):
         require(equal(number(old_balances[bid]["CURBAL"]).add(number(changes.get(bid, "0"))), row["CURBAL"]),
                 "Control sold sursa/destinatie esuat pentru INVBALANCESID %s." % bid)
     newids = set(r["ID"] for r in restored)
-    same_rows(before["fifo"], [r for r in after["fifo"] if ident(r, "INVLIFOFIFOCOSTID") not in newids], "INVLIFOFIFOCOSTID")
+    moved = set(m["ID"] for m in plan.get("fifo_moves", []))
+    same_rows([r for r in before["fifo"] if ident(r, "INVLIFOFIFOCOSTID") not in moved],
+              [r for r in after["fifo"] if ident(r, "INVLIFOFIFOCOSTID") not in newids and ident(r, "INVLIFOFIFOCOSTID") not in moved],
+              "INVLIFOFIFOCOSTID")
+    after_fifo = rowmap(after["fifo"], "INVLIFOFIFOCOSTID")
+    for move in plan.get("fifo_moves", []):
+        row = after_fifo.get(move["ID"])
+        require(row is not None and text(row["LOCATION"]) == move["LOCATION"] and text(row["SITEID"]) == move["SITEID"],
+                "FIFO %s nu a fost mutat in sursa." % move["ID"])
     same_rows(before["proof_fifo"], [r for r in after["proof_fifo"] if ident(r, "INVLIFOFIFOCOSTID") not in newids], "INVLIFOFIFOCOSTID")
     created = rowmap([r for r in after["fifo"] if ident(r, "INVLIFOFIFOCOSTID") in newids], "INVLIFOFIFOCOSTID")
     require(set(created) == newids and len(created) == len(plan["restoration"]), "Straturi lipsa sau duplicate.")
@@ -759,14 +912,19 @@ def verify(db, ctx, before, plan, restored):
             (None if blank(row["REFOBJECTID"]) else ident(row, "REFOBJECTID")) == expected["REFOBJECTID"] and
             text(row["COSTTYPE"]) == "FIFO" and blank(row["CONDITIONCODE"]), "Strat restaurat neconform.")
     for change in plan["balances"]:
-        item = change["ITEMNUM"]
-        old = [r for r in before["fifo"] if text(r["ITEMNUM"]) == item and text(r["LOCATION"]) == text(h["FROMSTORELOC"])]
-        new = [r for r in after["fifo"] if text(r["ITEMNUM"]) == item and text(r["LOCATION"]) == text(h["FROMSTORELOC"])]
-        require(equal(total(old, "QUANTITY").add(number(change["QUANTITY"])), total(new, "QUANTITY")), "Delta FIFO neconforma.")
+        item, loc, loc_site = change["ITEMNUM"], change["LOCATION"], change["SITEID"]
+        old = [r for r in before["fifo"] if text(r["ITEMNUM"]) == item and text(r["LOCATION"]) == loc and text(r["SITEID"]) == loc_site]
+        new = [r for r in after["fifo"] if text(r["ITEMNUM"]) == item and text(r["LOCATION"]) == loc and text(r["SITEID"]) == loc_site]
+        require(equal(total(old, "QUANTITY").add(number(change["QUANTITY"])), total(new, "QUANTITY")),
+                "Delta FIFO neconforma pentru %s / %s." % (item, loc))
+    for asset in plan.get("assets", []):
+        found = db.query("SELECT LOCATION, SITEID FROM ASSET WHERE ASSETNUM=? AND SITEID=?", (asset["ASSETNUM"], asset["SITEID"]))
+        require(len(found) == 1 and text(found[0]["LOCATION"]) == asset["LOCATION"],
+                "Activul %s nu a revenit in sursa." % asset["ASSETNUM"])
     old_status = rowmap(before["status_history"], "INVUSESTATUSID")
     same_rows(before["status_history"], [r for r in after["status_history"] if ident(r, "INVUSESTATUSID") in old_status], "INVUSESTATUSID")
     added = [r for r in after["status_history"] if ident(r, "INVUSESTATUSID") not in old_status]
-    require(len(added) == 1 and text(added[0]["STATUS"]) == "ENTERED", "Istoric status neconform.")
+    require(len(added) == 1 and text(added[0]["STATUS"]) == "CANCELLED", "Istoric status neconform.")
     require(any(plan["marker"] + "_END" in (r.get("LDTEXT") or "") for r in after["header_ld"]), "Audit nesalvat.")
     return after
 
@@ -789,13 +947,14 @@ def check_result_message(root):
 
 def summary(ctx, data, plan, executed):
     title = ("Transfer inversat: " if executed else "VERIFICARE OK LA MOMENTUL CITIRII: ") + ctx["bon"] + "/" + ctx["site"]
-    lines = [title, "Linii: %s; miscari: %s; expedieri: %s; straturi FIFO: %s." %
-             (len(data["lines"]), len(data["mtr"]), len(data["shipments"]), len(plan["restoration"]))]
-    detail = [r["ITEMNUM"] + ": +" + r["QUANTITY"] for r in plan["balances"]]
-    lines.append("Restituire: " + "; ".join(detail[:5]) + ("; ..." if len(detail) > 5 else ""))
-    lines.append("Valoare: " + plan["value"] + ". FIFO: datele intrarilor/INITIAL identificate unic.")
+    lines = [title, "Linii: %s; miscari: %s; expedieri: %s; FIFO noi: %s; FIFO mutate: %s; splituri: %s." %
+             (len(data["lines"]), len(data["mtr"]), len(data["shipments"]), len(plan["restoration"]),
+              len(plan.get("fifo_moves", [])), len(data["splits"]))]
+    detail = [r["ITEMNUM"] + "@" + r.get("LOCATION", "") + ": " + r["QUANTITY"] for r in plan["balances"]]
+    lines.append("Solduri: " + "; ".join(detail[:5]) + ("; ..." if len(detail) > 5 else ""))
+    lines.append("Valoare: " + plan["value"] + ". Receptie: " + ("COMPLETE, FIFO mutat in sursa." if plan.get("received") else "NONE, FIFO reconstruit."))
     if executed:
-        lines.extend(["Bon ENTERED, fara linii. Audit pe bon. Destinatiile nu au fost debitate.",
+        lines.extend(["Bon CANCELLED. INVUSELINE ramane; INVUSELINESPLIT a fost sters daca exista.",
                       "CXCURBAL istoric ramane in fluxul separat de recalculare."])
     else:
         lines.extend(["NUMAI CITIRE: nu s-au modificat date si nu s-au rezervat secvente.",

@@ -76,6 +76,7 @@ try:
     if status == "CANCELLED":
         phase = "execution"; _ext_cancelled()
     elif usetype == "TRANSFER":
+        raise Exception("CXCANBC anuleaza numai USETYPE=ISSUE. Transferurile se anuleaza cu CXCANTRAN (orice site, rotativ sau nu, cu sau fara receptie).")
         # Nu trimitem un bon cu tranzactii de consum in ramura de transfer.
         # Exemplele MIXED din TEST arata ca tipul din antet nu e suficient;
         # aici validam explicit ca ramura aleasa contine doar transferuri.
