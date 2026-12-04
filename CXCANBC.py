@@ -2,25 +2,14 @@
 #
 #   CXCANBC script - INVUSE
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.4 DRAFT - rotating: fara blocare pe cost CXSTOCURI vs MATRECTRANS
+#   Version: 17.5.3 DRAFT - INVUSELINESPLIT via MAT*.INVUSELINESPLITID
 #   Launchpoint: Buton CXCANBC de pe Bon Consum (INVUSE)
 #   Anulare Bon Consum / Transfer CFR
-#   v13.6: fix postcheck pentru mai multe linii cu acelasi ITEMNUM
-#   v13.9: SHIPPED precheck stoc + suport multi-split rotating per transfer/receipt
-#   v13.9.1: cleanup ASSETTRANS + CXFOLOSINTA legat exact de SHIPRECEIPT
-#   v16: INVUSE/INVUSELINE pastrate; STATUS=CANCELLED
-#   v17 rotating=1:
-#     - sterge INVUSELINESPLIT; pastreaza INVUSELINE
-#     - FARA UPDATE CXSTOCURI.CXCURBAL / INVBALANCES (CHECK FIFO manual)
-#     - INVLIFOFIFOCOST: UPDATE LOCATION->FROMSTORELOC (fara DELETE, fara INSERT;
-#       fara verificare provenienta origine — nu blocheaza anularea)
-#     - INSERT doar INVUSESTATUS
-#     - DELETE: ASSETTRANS, CXFOLOSINTA(dest), CXSTOCURI x2, MATRECTRANS
-#     - CXFOLOSINTA (reguli CXADDTOCXFOLOSINTA):
-#         * dest (CXREFMBO=MATRECTRANS) trebuie sa fie varful lantului
-#           (CXLADATA/CXREFMBOTO/CXREFIDTO NULL, fara copil CXREFMBO=CXFOLOSINTA)
-#         * daca exista sursa inchisa pe CXREFMBOTO/CXREFIDTO -> REOPEN
-#           (NULL pe CXLADATA/CXREFMBOTO/CXREFIDTO), apoi DELETE dest
+#   Library: CXCANBCEXT (fara launch point) via service.invokeScript
+#   v17.5 CANCELLED leftovers + postcheck COMPLETE/SHIPPED
+#   v17.5.2: sterge INVUSELINESPLIT pe COMPLETE/SHIPPED/CANCELLED leftovers
+#   v17.5.3: splituri gasite prin MATUSETRANS/MATRECTRANS.INVUSELINESPLITID
+#            (nu INVUSELINE.INVUSEID)
 #
 ###############################################
 from psdi.server import MXServer
@@ -28,7 +17,20 @@ from java.sql import Connection, Statement, ResultSet
 from psdi.mbo import Mbo
 from psdi.util import MXApplicationException
 from java.math import BigDecimal
+from java.util import HashMap
 mxserver = MXServer.getMXServer(); userInfo = mxserver.getSystemUserInfo(); service.log_info('*** Starting Script CXCANBC - INVUSE ***')
+def _ext_cancelled():
+    ctx = HashMap(); ctx.put("ext_action", "cancelled"); ctx.put("stmt", s); ctx.put("invuseid", invuseid); ctx.put("invusenum", invusenum); ctx.put("siteid", siteid)
+    return service.invokeScript("CXCANBCEXT", ctx)
+def _ext_assert_clean():
+    ctx = HashMap(); ctx.put("ext_action", "assert_clean"); ctx.put("stmt", s); ctx.put("invuseid", invuseid); ctx.put("invusenum", invusenum); ctx.put("siteid", siteid)
+    return service.invokeScript("CXCANBCEXT", ctx)
+def _ext_build_cxcurbal(partitions, target_ids):
+    ctx = HashMap(); ctx.put("ext_action", "build_cxcurbal"); ctx.put("stmt", s); ctx.put("partitions", partitions); ctx.put("target_ids", target_ids)
+    return service.invokeScript("CXCANBCEXT", ctx).get("cxcurbal_plan")
+def _ext_apply_cxcurbal(plan):
+    ctx = HashMap(); ctx.put("ext_action", "apply_cxcurbal"); ctx.put("stmt", s); ctx.put("cxcurbal_plan", plan)
+    return service.invokeScript("CXCANBCEXT", ctx)
 # Mbo-ul curent de pe obiectul INVUSE
 invuse_mbo = mbo
 if invuse_mbo is None:
@@ -39,51 +41,20 @@ service.log_info( '*** INVUSENUM = %s, INVUSEID = %s, STATUS = %s, USETYPE = %s 
 # 1. Conditii de rulare:
 #    - status = COMPLETE
 #    - sau status = SHIPPED si USETYPE = TRANSFER
-#    - exista cel putin o linie in INVUSELINE
+#    - sau status = CANCELLED (cleanup leftovers dupa anulare incompleta)
+#    - COMPLETE/SHIPPED: exista cel putin o linie in INVUSELINE
+#    - CANCELLED: liniile pot lipsi (butonul Maximo le-a sters uneori)
 linesSet = invuse_mbo.getMboSet("INVUSELINE"); conditii_ok = True
-if status not in ("COMPLETE", "SHIPPED"): service.log_info('*** Status nu este COMPLETE sau SHIPPED, nu se ruleaza scriptul ***'); conditii_ok = False
+if status not in ("COMPLETE", "SHIPPED", "CANCELLED"): service.log_info('*** Status nu este COMPLETE/SHIPPED/CANCELLED, nu se ruleaza scriptul ***'); conditii_ok = False
 if status == "SHIPPED" and usetype != "TRANSFER": service.log_info('*** Status SHIPPED permis doar pentru USETYPE=TRANSFER ***'); service.error("CXANULARE", "NECESITASUPORT", [invusenum, "Bonul SHIPPED cu tipul %s necesita verificare de suport." % usetype])
 if status == "SHIPPED": service.error("CXANULARE", "NECESITASUPORT", [invusenum, "Provenienta FIFO a transferului SHIPPED nu este inca validata pentru anulare automata."])
-if linesSet is None or linesSet.isEmpty():
+if status in ("COMPLETE", "SHIPPED") and (linesSet is None or linesSet.isEmpty()):
     service.log_info('*** Nu exista linii INVUSELINE, nu se ruleaza scriptul ***'); conditii_ok = False
-# daca nu sunt indeplinite conditiile -> afisam mesaj si oprim
+# daca nu sunt indeplinite conditiile -> mesaj clar (evita CXANULARE/CONDITII -> ~null~)
 if not conditii_ok:
-    raise MXApplicationException("CXANULARE", "CONDITII")
+    service.error("CXANULARE", "NECESITASUPORT", [invusenum, "Bonul nu poate fi anulat automat: statusul trebuie sa fie COMPLETE, SHIPPED sau CANCELLED (cu resturi)."])
 # 2. Obtinem conexiune DB (pe obiectul INVUSE)
 currentSet = mxserver.getMboSet("INVUSE", userInfo); currentMbo = currentSet.getMbo(0); con = currentMbo.getMboServer().getDBConnection(userInfo.getConnectionKey()); schema = currentMbo.getMboServer().getSchemaOwner().upper(); s = con.createStatement()
-def build_cxcurbal_rebase_plan(partitions, target_ids):
-    """Calculeaza doar efectul bonului, dupa cheia/ordinea CXSTOCURIUPDATECURBAL."""
-    plan = []; found_target_ids = set()
-    for item, location, site, group, cost in sorted(partitions):
-        rows_sql = ( "SELECT CXSTOCURIID, CXDOCUMENTDATE, CXREFID, CXREF, CXQTY, CXCURBAL " "FROM CXSTOCURI WHERE ITEMNUM='%s' AND LOCATION='%s' " "AND SITEID='%s' AND COMMODITYGROUP='%s' AND UNITCOST=%s " "ORDER BY CXDOCUMENTDATE, CXREFID" % (item.replace("'", "''"), location.replace("'", "''"), site.replace("'", "''"), group.replace("'", "''"), cost) )
-        rs = s.executeQuery(rows_sql); rows = []
-        while rs.next():
-            refid = rs.getLong(3)
-            if rs.wasNull(): refid = None
-            rows.append((rs.getLong(1), rs.getTimestamp(2), refid, rs.getString(4), rs.getBigDecimal(5), rs.getBigDecimal(6)))
-        rs.close(); removed_qty = BigDecimal("0"); previous_order_key = None
-        for rowid, document_date, refid, ref, qty, old_balance in rows:
-            if document_date is None: raise Exception("CXCURBAL: CXDOCUMENTDATE lipsa pentru CXSTOCURIID=%s" % str(rowid))
-            order_key = (str(document_date), refid)
-            if order_key == previous_order_key: raise Exception("CXCURBAL: ordine ambigua CXDOCUMENTDATE/CXREFID pentru CXSTOCURIID=%s" % str(rowid))
-            previous_order_key = order_key
-            if ref == "INITIAL":
-                if rowid in target_ids: raise Exception("CXCURBAL: nu se poate elimina un rand INITIAL, CXSTOCURIID=%s" % str(rowid))
-                removed_qty = BigDecimal("0")
-                continue
-            if rowid in target_ids:
-                if qty is None: raise Exception("CXCURBAL: CXQTY lipsa pe randul de anulat, CXSTOCURIID=%s" % str(rowid))
-                found_target_ids.add(rowid); removed_qty = removed_qty.add(qty)
-            elif removed_qty.signum() != 0:
-                if old_balance is None: raise Exception("CXCURBAL: sold ulterior lipsa, CXSTOCURIID=%s" % str(rowid))
-                plan.append((rowid, old_balance, old_balance.subtract(removed_qty)))
-    if found_target_ids != target_ids: raise Exception("CXCURBAL: nu au fost gasite toate randurile de anulat in partitiile validate")
-    return plan
-def apply_cxcurbal_rebase_plan(plan):
-    """Aplica ajustarile in tranzactia bonului, dupa stergerea randurilor tinta."""
-    for rowid, old_balance, new_balance in plan:
-        update_sql = ( "UPDATE CXSTOCURI SET CXCURBAL=%s " "WHERE CXSTOCURIID=%s AND CXCURBAL=%s" % (str(new_balance), str(rowid), str(old_balance)) )
-        if s.executeUpdate(update_sql) != 1: raise Exception("CXCURBAL: rand modificat concurent, CXSTOCURIID=%s" % str(rowid))
 def preflight_reason(error):
     """Motiv relevant pentru utilizator = textul exceptiei (scurtat); jurnalul pastreaza tot."""
     detail = str(error).strip()
@@ -97,7 +68,15 @@ try:
     service.log_info('*** CXCANBC - START DB OPERATIONS ***')
     if con.getAutoCommit(): raise Exception("CXCANBC necesita tranzactie DB cu AutoCommit dezactivat pentru rollback complet")
     phase = "preflight"
-    if usetype == "TRANSFER":
+    # ------------------------------------------------------------------
+    # v17.5 - CANCELLED: doar cleanup leftovers (anulare incompleta).
+    # Nu reintram in ramurile COMPLETE/SHIPPED: stocul/FIFO pot fi deja
+    # atinse de butonul Maximo; curatam doar istoricul de raport pe INVUSEID.
+    # ------------------------------------------------------------------
+    if status == "CANCELLED":
+        phase = "execution"; _ext_cancelled()
+    elif usetype == "TRANSFER":
+        raise Exception("CXCANBC anuleaza numai USETYPE=ISSUE. Transferurile se anuleaza cu CXCANTRAN (orice site, rotativ sau nu, cu sau fara receptie).")
         # Nu trimitem un bon cu tranzactii de consum in ramura de transfer.
         # Exemplele MIXED din TEST arata ca tipul din antet nu e suficient;
         # aici validam explicit ca ramura aleasa contine doar transferuri.
@@ -453,11 +432,13 @@ try:
                     for (lifocostid, layer_qty) in fifo_rows:
                         if qty_to_restore <= 0: break
                         inc = qty_to_restore; lifoUpdate = ( "UPDATE INVLIFOFIFOCOST " "SET QUANTITY = QUANTITY + %s " "WHERE INVLIFOFIFOCOSTID = %s" % (str(inc), str(lifocostid)) ); service.log_info('*** INVLIFOFIFOCOST UPDATE *** ' + lifoUpdate); s.execute(lifoUpdate); qty_to_restore = qty_to_restore - inc
-            # 3.5 Stergeri / update-uri COMPLETE (v16: pastram linii; STATUS=CANCELLED)
-            # Notă: ramura e inca dead-code (raise deasupra); aliniata deja la v16.
+            # 3.5 Stergeri / update-uri COMPLETE (v17.5.3: sterge INVUSELINESPLIT; pastram INVUSELINE)
+            # Notă: ramura e inca dead-code (raise deasupra).
             cxstocuriDelete = ( "DELETE FROM CXSTOCURI " "WHERE CXREFMBO = 'MATUSETRANS' " "AND CXREFID IN (" "    SELECT M.MATUSETRANSID " "    FROM MATUSETRANS M " "    WHERE M.INVUSEID = %s)" % str(invuseid) ); service.log_info('*** CXSTOCURI DELETE *** ' + cxstocuriDelete); s.execute(cxstocuriDelete)
+            # Spliturile inainte de MATUSETRANS (legatura e MATUSETRANS.INVUSELINESPLITID).
+            invuselinesplitDelete = ( "DELETE FROM INVUSELINESPLIT WHERE INVUSELINESPLITID IN (" "SELECT INVUSELINESPLITID FROM MATUSETRANS WHERE INVUSEID=%s AND INVUSELINESPLITID IS NOT NULL)" % str(invuseid) ); service.log_info('*** V17.5.3 INVUSELINESPLIT DELETE *** ' + invuselinesplitDelete); s.execute(invuselinesplitDelete)
             matusetransDelete = ( "DELETE FROM MATUSETRANS " "WHERE INVUSEID = %s" % str(invuseid) ); service.log_info('*** MATUSETRANS DELETE *** ' + matusetransDelete); s.execute(matusetransDelete)
-            service.log_info('*** V16 KEEP INVUSELINESPLIT + INVUSELINE pe bon CANCELLED ***')
+            service.log_info('*** V17.5.3 KEEP INVUSELINE pe bon CANCELLED ***')
             invusestatusInsert = ( "INSERT INTO INVUSESTATUS (INVUSESTATUSID, INVUSENUM, SITEID, ORGID, STATUS, CHANGEDATE, CHANGEBY) " "VALUES (NEXT VALUE FOR INVUSESTATUSSEQ, '%s', '%s', '%s', 'CANCELLED', CURRENT TIMESTAMP, '%s')" % (invusenum.replace("'", "''"), siteid.replace("'", "''"), orgid.replace("'", "''"), userInfo.getUserName().replace("'", "''")) ); service.log_info('*** V16 INVUSESTATUS CANCELLED INSERT *** ' + invusestatusInsert); s.execute(invusestatusInsert)
             invuseUpdate = ( "UPDATE INVUSE " "SET STATUS = 'CANCELLED', STATUSDATE = CURRENT TIMESTAMP " "WHERE INVUSEID = %s" % str(invuseid) ); service.log_info('*** V16 INVUSE UPDATE -> CANCELLED *** ' + invuseUpdate); s.execute(invuseUpdate)
     # 4. Anulare Transfer - status SHIPPED
@@ -706,7 +687,7 @@ try:
             raise Exception("CXCANBC v13.9.1: nu s-au putut numara INVUSELINESPLIT")
         split_count_expected = rsSplitCount.getInt(1); rsSplitCount.close()
         if split_count_expected != len(validated_split_ids): raise Exception( "CXCANBC v13.9.1: exista splituri nereferite de SHIPTRANSFER. TOTAL=%s VALIDATE=%s" % (str(split_count_expected), str(len(validated_split_ids))) )
-        cxcurbal_rebase_plan = build_cxcurbal_rebase_plan(validated_cx_partitions, validated_cx_ids); service.log_info( '*** CXCANBC v13.9.1 - SHIPPED PRECHECK COMPLET OK: %s tranzactii validate ***' % str(len(validated_matrectrans_ids)) )
+        cxcurbal_rebase_plan = _ext_build_cxcurbal(validated_cx_partitions, validated_cx_ids); service.log_info( '*** CXCANBC v13.9.1 - SHIPPED PRECHECK COMPLET OK: %s tranzactii validate ***' % str(len(validated_matrectrans_ids)) )
         # -----------------------------------------------------------------
         # EXECUTIE - doar dupa PRECHECK COMPLET.
         # -----------------------------------------------------------------
@@ -808,13 +789,17 @@ try:
         # 4.10 Stergem doar CXSTOCURI aferente tranzactiilor validate.
         ids_csv = ",".join([str(x) for x in validated_matrectrans_ids]); cxstocuriDelete = ( "DELETE FROM CXSTOCURI WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)" % ids_csv ); service.log_info('*** V13.9.1 CXSTOCURI DELETE VALIDATED *** ' + cxstocuriDelete); deleted_cx = s.executeUpdate(cxstocuriDelete)
         if deleted_cx != len(validated_matrectrans_ids): raise Exception( "CXCANBC v13.9.1: CXSTOCURI DELETE a sters %s randuri, asteptat %s" % (str(deleted_cx), str(len(validated_matrectrans_ids))) )
-        apply_cxcurbal_rebase_plan(cxcurbal_rebase_plan)
+        _ext_apply_cxcurbal(cxcurbal_rebase_plan)
         # 4.11 Stergem doar MATRECTRANS validate.
         matrectransDelete = ( "DELETE FROM MATRECTRANS WHERE MATRECTRANSID IN (%s)" % ids_csv ); service.log_info('*** V13.9.1 MATRECTRANS DELETE VALIDATED *** ' + matrectransDelete); deleted_matrec = s.executeUpdate(matrectransDelete)
         if deleted_matrec != len(validated_matrectrans_ids):
             raise Exception( "CXCANBC v13.9.1: MATRECTRANS DELETE a sters %s randuri, asteptat %s" % (str(deleted_matrec), str(len(validated_matrectrans_ids))) )
-        # 4.12/4.13 v16: pastram INVUSELINESPLIT + INVUSELINE pe bonul CANCELLED.
-        service.log_info('*** V16 KEEP INVUSELINESPLIT (count=%s) INVUSELINE (count=%s) ***' % (str(split_count_expected), str(line_count_expected)))
+        # 4.12 v17.5.2: stergem INVUSELINESPLIT; INVUSELINE ramane pe bonul CANCELLED.
+        if split_count_expected > 0:
+            invuselinesplitDelete = ( "DELETE FROM INVUSELINESPLIT WHERE INVUSELINEID IN (%s)" % shipped_line_ids_csv ); service.log_info('*** V17.5.2 SHIPPED INVUSELINESPLIT DELETE *** ' + invuselinesplitDelete)
+            if s.executeUpdate(invuselinesplitDelete) != split_count_expected:
+                raise Exception("INVUSELINESPLIT DELETE nu a sters toate randurile bonului (asteptat %s)" % str(split_count_expected))
+        service.log_info('*** V17.5.2 KEEP INVUSELINE (count=%s) ***' % str(line_count_expected))
         # 4.14 Adaugam CANCELLED in istoric (nu stergem SHIPPED).
         invusestatusInsert = ( "INSERT INTO INVUSESTATUS (INVUSESTATUSID, INVUSENUM, SITEID, ORGID, STATUS, CHANGEDATE, CHANGEBY) " "VALUES (NEXT VALUE FOR INVUSESTATUSSEQ, '%s', '%s', '%s', 'CANCELLED', CURRENT TIMESTAMP, '%s')" % (invusenum.replace("'", "''"), siteid.replace("'", "''"), orgid.replace("'", "''"), userInfo.getUserName().replace("'", "''")) )
         service.log_info('*** V16 INVUSESTATUS CANCELLED INSERT *** ' + invusestatusInsert)
@@ -823,6 +808,9 @@ try:
         invuseUpdate = ( "UPDATE INVUSE SET STATUS='CANCELLED', STATUSDATE=CURRENT TIMESTAMP " "WHERE INVUSEID=%s" % str(invuseid) ); service.log_info('*** V16 INVUSE UPDATE SHIPPED -> CANCELLED *** ' + invuseUpdate)
         if s.executeUpdate(invuseUpdate) != 1: raise Exception( "CXCANBC v16: INVUSE UPDATE nu a modificat exact 1 rand pentru INVUSEID=%s" % str(invuseid) )
         service.log_info('*** CXCANBC v16 - SHIPPED TRANSFER finished OK ***')
+    # v17.5: dupa COMPLETE/SHIPPED, leftovers pe INVUSEID trebuie sa fie 0 (library CXCANBCEXT)
+    if status in ("COMPLETE", "SHIPPED"):
+        _ext_assert_clean()
     con.commit(); committed = True; service.log_info('*** CXCANBC - INVUSE finished OK - Bon: %s ***' % invusenum)
 except Exception, e:
     service.log_info('*** ERROR in CXCANBC - INVUSE: %s ***' % str(e)); rollback_ok = False
