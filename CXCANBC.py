@@ -2,10 +2,10 @@
 #
 #   CXCANBC script - INVUSE
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5.6 - slim: doar ISSUE + CANCELLED leftovers
+#   Version: 17.5.7 - ISSUE: qty pe split/toleranta 3 zecimale
 #   Launchpoint: Buton CXCANBC de pe Bon Consum (INVUSE)
 #   Transfer: CXCANTRAN. Library: CXCANBCEXT
-#   v17.5.5 COMPLETE/ISSUE; v17.5.6 fara ramuri TRANSFER moarte (Mark invalid)
+#   v17.5.5 COMPLETE/ISSUE; v17.5.6 slim Mark invalid; v17.5.7 qty MATUSE vs split
 #
 ###############################################
 from psdi.server import MXServer
@@ -56,7 +56,7 @@ try:
     elif status == "COMPLETE":
         if usetype != "ISSUE":
             raise Exception("CXCANBC: COMPLETE/%s neacoperit; doar ISSUE (transfer: CXCANTRAN)." % usetype)
-        service.log_info('*** CXCANBC v17.5.6 COMPLETE ISSUE PRECHECK ***')
+        service.log_info('*** CXCANBC v17.5.7 COMPLETE ISSUE PRECHECK ***')
         if not fromstoreloc:
             raise Exception("CXCANBC: FROMSTORELOC lipsa pe INVUSE ISSUE")
         line_ids = []; line_qty = {}; line = linesSet.moveFirst()
@@ -92,10 +92,28 @@ try:
             if rotasset and rotasset not in rot_assets: rot_assets.append(rotasset)
         rsMu.close()
         if len(matuse_ids) == 0: raise Exception("CXCANBC: COMPLETE/ISSUE fara MATUSETRANS")
+        # Expected pe linie: suma INVUSELINESPLIT daca exista (FIFO multi-pret);
+        # altfel INVUSELINE.QUANTITY. Comparatie la 3 zecimale (Maximo inventory).
+        split_qty_by_line = {}
+        if len(line_ids) > 0:
+            lids_csv = ",".join([str(x) for x in line_ids])
+            rsSp = s.executeQuery("SELECT INVUSELINEID, QUANTITY FROM INVUSELINESPLIT WHERE INVUSELINEID IN (%s)" % lids_csv)
+            while rsSp.next():
+                slid = rsSp.getLong(1); sq = abs(rsSp.getDouble(2))
+                split_qty_by_line[slid] = split_qty_by_line.get(slid, 0.0) + sq
+            rsSp.close()
+        def _r3(v):
+            return round(float(v) + 1e-9, 3)
         for lid, qty in line_qty.items():
             got = mu_qty_by_line.get(lid, 0.0)
-            if abs(got - qty) > 0.000001:
-                raise Exception("CXCANBC: cantitate MATUSE != INVUSELINE pe %s" % str(lid))
+            expected = split_qty_by_line[lid] if lid in split_qty_by_line else qty
+            if _r3(got) != _r3(expected) and _r3(got) != _r3(qty):
+                raise Exception("CXCANBC: cantitate MATUSE (%s) != linie/split (%s) pe %s" % (str(got), str(expected), str(lid)))
+        # Total bon: MATUSE trebuie sa acopere toate liniile.
+        if _r3(sum(mu_qty_by_line.values())) != _r3(sum(line_qty.values())):
+            # Daca spliturile explica totalul MATUSE, acceptam (linie.QTY poate fi stale).
+            if not split_qty_by_line or _r3(sum(mu_qty_by_line.values())) != _r3(sum(split_qty_by_line.values())):
+                raise Exception("CXCANBC: total MATUSE != total INVUSELINE pe bon")
         mids_csv = ",".join([str(x) for x in matuse_ids])
         validated_cx_partitions = set(); validated_cx_ids = set()
         for mid, lid, itemnum, abs_qty, unitcost, rotasset in matuse_rows:
@@ -133,7 +151,7 @@ try:
                 rsA.close(); raise Exception("CXCANBC: ASSET %s lipseste in site %s" % (rotasset, siteid))
             rsA.close()
         cxcurbal_rebase_plan = _ext_build_cxcurbal(validated_cx_partitions, validated_cx_ids)
-        service.log_info('*** CXCANBC v17.5.6 ISSUE PRECHECK OK MATUSE=%s CX=%s ***' % (str(len(matuse_ids)), str(len(validated_cx_ids))))
+        service.log_info('*** CXCANBC v17.5.7 ISSUE PRECHECK OK MATUSE=%s CX=%s ***' % (str(len(matuse_ids)), str(len(validated_cx_ids))))
         phase = "execution"
         _ext_apply_cxcurbal(cxcurbal_rebase_plan)
         for rotasset in rot_assets:
@@ -164,7 +182,7 @@ try:
             raise Exception("INVUSESTATUS INSERT esuat")
         if s.executeUpdate("UPDATE INVUSE SET STATUS='CANCELLED', STATUSDATE=CURRENT TIMESTAMP WHERE INVUSEID=%s AND STATUS='COMPLETE'" % str(invuseid)) != 1:
             raise Exception("INVUSE UPDATE esuat")
-        service.log_info('*** CXCANBC v17.5.6 COMPLETE ISSUE OK; Check FIFO pe CURBAL/FIFO ***')
+        service.log_info('*** CXCANBC v17.5.7 COMPLETE ISSUE OK; Check FIFO pe CURBAL/FIFO ***')
     if status == "COMPLETE":
         _ext_assert_clean()
     con.commit(); committed = True; service.log_info('*** CXCANBC OK Bon: %s ***' % invusenum)
