@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.6 - INSERTITEM cu cantitate 0 ramane
+# VERSION:              3.0.7 - transfer intre site-uri: SITEID poate fi destinatia
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.6"
+VERSION = "3.0.7"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -318,6 +318,11 @@ def collect(db, ctx, lock=False, scope=None):
             to_site = text(line.get("TOSITEID")) or ctx["site"]
             combinations.add((text(line["ITEMNUM"]), text(line["ITEMSETID"]), ctx["site"], text(line["FROMSTORELOC"])))
             combinations.add((text(line["ITEMNUM"]), text(line["ITEMSETID"]), to_site, text(line["TOSTORELOC"])))
+        for rec in receipts_rows:
+            if blank(rec.get("TOSTORELOC")) or blank(rec.get("ITEMNUM")):
+                continue
+            rec_site = text(rec.get("SITEID")) or ctx["site"]
+            combinations.add((text(rec["ITEMNUM"]), text(rec.get("ITEMSETID")) or list(itemsets)[0], rec_site, text(rec["TOSTORELOC"])))
         scope.update(itemset=list(itemsets)[0], items=sorted(set(text(r["ITEMNUM"]) for r in data["lines"])),
                      combinations=sorted(combinations),
                      cost_pairs=sorted(set((text(r["ITEMNUM"]), unicode(number(r["UNITCOST"]))) for r in data["mtr"])),
@@ -642,6 +647,17 @@ def rotating_origin(data, rot, item, source, site, unitcost):
     return ident(hits[0], "MATRECTRANSID")
 
 
+def destination_site(line, site, receipts):
+    # Linia poate avea TOSITEID gol. Atunci site-ul real este cel al receptiei.
+    declared = text(line.get("TOSITEID"))
+    if declared:
+        return declared
+    found = set(text(r.get("SITEID")) for r in receipts if ident(r, "INVUSELINEID") == ident(line, "INVUSELINEID") and not blank(r.get("SITEID")))
+    if len(found) == 1:
+        return list(found)[0]
+    return site
+
+
 def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
     by_transfer = {}
     for rec in data["receipts"]:
@@ -653,7 +669,7 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
         require(len(pair) == 1, "Mai multe SHIPRECEIPT pentru SHIPTRANSFER %s." % mid)
         rec = pair[0]
         line = lines[ident(move, "INVUSELINEID")]
-        to_site = text(line.get("TOSITEID")) or site
+        to_site = destination_site(line, site, data["receipts"])
         to_loc = text(line["TOSTORELOC"])
         require(text(rec["ITEMNUM"]) == text(move["ITEMNUM"]) and equal(rec["QUANTITY"], move["QUANTITY"]) and
                 equal(rec["UNITCOST"], move["UNITCOST"]) and text(rec["FROMSTORELOC"]) == source and
@@ -712,7 +728,7 @@ def plan_full_return(data, plan, moves, lines, source, site):
         ret = pair[0]
         move = moves[ident(rec, "RECEIPTREF")]
         line = lines[ident(move, "INVUSELINEID")]
-        to_site = text(line.get("TOSITEID")) or site
+        to_site = destination_site(line, site, data["receipts"])
         to_loc = text(line["TOSTORELOC"])
         require(ident(ret, "INVUSELINEID") == ident(move, "INVUSELINEID") and
                 (blank(ret.get("INVUSEID")) or ident(ret, "INVUSEID") == ident(data["header"], "INVUSEID")) and
@@ -820,6 +836,7 @@ def validate(data, ctx):
     require(set(text(r["ITEMNUM"]) for r in data["items"]) == set(scope["items"]) and
             len(data["items"]) == len(scope["items"]), "Articol lipsa sau duplicat.")
     line_sites = set(text(r.get("TOSITEID")) or site for r in data["lines"])
+    line_sites.update(text(r.get("SITEID")) for r in data["receipts"] if not blank(r.get("SITEID")))
     for sl in data["shipments"]:
         require(text(sl["INVUSENUM"]) == ctx["bon"] and text(sl["FROMSITEID"]) == site and
                 text(sl["SITEID"]) in line_sites | set([site]) and text(sl["ORGID"]) == org and
@@ -854,9 +871,12 @@ def validate(data, ctx):
         lid = ident(move, "INVUSELINEID")
         require(lid in lines and ident(move, "INVUSEID") == ctx["id"], "MTR al unei alte linii/document.")
         line = lines[lid]
-        require(text(move["ISSUETYPE"]) == "SHIPTRANSFER" and blank(move.get("RECEIPTREF")) and
+        to_site = destination_site(line, site, data["receipts"])
+        paired = [r for r in data["receipts"] if ident(r, "RECEIPTREF") == mid]
+        ref_ok = blank(move.get("RECEIPTREF")) or (len(paired) == 1 and ident(move, "RECEIPTREF") == ident(paired[0], "MATRECTRANSID"))
+        require(text(move["ISSUETYPE"]) == "SHIPTRANSFER" and ref_ok and
                 text(move["ITEMNUM"]) == text(line["ITEMNUM"]) and text(move["ITEMSETID"]) == scope["itemset"] and
-                text(move["SITEID"]) == site and text(move["FROMSITEID"]) == site and text(move["ORGID"]) == org and
+                text(move["SITEID"]) in (site, to_site) and text(move["FROMSITEID"]) == site and text(move["ORGID"]) == org and
                 text(move["FROMSTORELOC"]) == source and text(move["TOSTORELOC"]) == text(line["TOSTORELOC"]) and
                 number(move["QUANTITY"]).signum() > 0 and number(move["UNITCOST"]).signum() >= 0,
                 "MTR %s nu este o expediere pozitiva conforma rutei bonului." % mid)
@@ -880,7 +900,7 @@ def validate(data, ctx):
     groups = match_shipments(data, split_map)
     for group in groups.values():
         row, line = group["row"], lines[ident(group["row"], "INVUSELINEID")]
-        to_site = text(line.get("TOSITEID")) or site
+        to_site = destination_site(line, site, data["receipts"])
         require(text(row["SITEID"]) in (site, to_site) and text(row["FROMSITEID"]) == site and text(row["ORGID"]) == org and
                 text(row["FROMSTORELOC"]) == source and text(row["TOSTORELOC"]) == text(line["TOSTORELOC"]) and
                 text(row["ITEMNUM"]) == text(line["ITEMNUM"]) and text(row["ITEMSETID"]) == scope["itemset"] and
