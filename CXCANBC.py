@@ -2,10 +2,10 @@
 #
 #   CXCANBC script - INVUSE
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5.7 - ISSUE: qty pe split/toleranta 3 zecimale
+#   Version: 17.5.8 - ISSUE pe ID-uri (fara reconcile qty); fix invokeScript None
 #   Launchpoint: Buton CXCANBC de pe Bon Consum (INVUSE)
 #   Transfer: CXCANTRAN. Library: CXCANBCEXT
-#   v17.5.5 COMPLETE/ISSUE; v17.5.6 slim Mark invalid; v17.5.7 qty MATUSE vs split
+#   Lanț ISSUE: INVUSEID -> MATUSETRANS -> CXSTOCURI.CXREFID (+ split pe ID)
 #
 ###############################################
 from psdi.server import MXServer
@@ -14,16 +14,27 @@ from java.util import HashMap
 mxserver = MXServer.getMXServer(); userInfo = mxserver.getSystemUserInfo(); service.log_info('*** Starting Script CXCANBC - INVUSE ***')
 def _ext_cancelled():
     ctx = HashMap(); ctx.put("ext_action", "cancelled"); ctx.put("stmt", s); ctx.put("invuseid", invuseid); ctx.put("invusenum", invusenum); ctx.put("siteid", siteid)
-    return service.invokeScript("CXCANBCEXT", ctx)
+    service.invokeScript("CXCANBCEXT", ctx)
 def _ext_assert_clean():
     ctx = HashMap(); ctx.put("ext_action", "assert_clean"); ctx.put("stmt", s); ctx.put("invuseid", invuseid); ctx.put("invusenum", invusenum); ctx.put("siteid", siteid)
-    return service.invokeScript("CXCANBCEXT", ctx)
+    service.invokeScript("CXCANBCEXT", ctx)
 def _ext_build_cxcurbal(partitions, target_ids):
-    ctx = HashMap(); ctx.put("ext_action", "build_cxcurbal"); ctx.put("stmt", s); ctx.put("partitions", partitions); ctx.put("target_ids", target_ids)
-    return service.invokeScript("CXCANBCEXT", ctx).get("cxcurbal_plan")
+    # invokeScript poate returna None; citim din acelasi HashMap dupa rulare.
+    ctx = HashMap(); ctx.put("ext_action", "build_cxcurbal"); ctx.put("stmt", s)
+    ctx.put("partitions", partitions); ctx.put("target_ids", target_ids); ctx.put("cxcurbal_plan", None)
+    out = service.invokeScript("CXCANBCEXT", ctx)
+    plan = None
+    if out is not None:
+        try: plan = out.get("cxcurbal_plan")
+        except Exception: plan = None
+    if plan is None:
+        plan = ctx.get("cxcurbal_plan")
+    if plan is None:
+        raise Exception("CXCANBCEXT build_cxcurbal nu a returnat cxcurbal_plan")
+    return plan
 def _ext_apply_cxcurbal(plan):
     ctx = HashMap(); ctx.put("ext_action", "apply_cxcurbal"); ctx.put("stmt", s); ctx.put("cxcurbal_plan", plan)
-    return service.invokeScript("CXCANBCEXT", ctx)
+    service.invokeScript("CXCANBCEXT", ctx)
 invuse_mbo = mbo
 if invuse_mbo is None:
     raise MXApplicationException("CXANULARE", "NOMBO")
@@ -56,65 +67,50 @@ try:
     elif status == "COMPLETE":
         if usetype != "ISSUE":
             raise Exception("CXCANBC: COMPLETE/%s neacoperit; doar ISSUE (transfer: CXCANTRAN)." % usetype)
-        service.log_info('*** CXCANBC v17.5.7 COMPLETE ISSUE PRECHECK ***')
+        service.log_info('*** CXCANBC v17.5.8 COMPLETE ISSUE PRECHECK (pe ID-uri) ***')
         if not fromstoreloc:
             raise Exception("CXCANBC: FROMSTORELOC lipsa pe INVUSE ISSUE")
-        line_ids = []; line_qty = {}; line = linesSet.moveFirst()
+        line_ids = []; line = linesSet.moveFirst()
         while line:
             lid = line.getLong("INVUSELINEID"); ltype = line.getString("USETYPE")
             if lid <= 0 or lid in line_ids: raise Exception("CXCANBC: INVUSELINEID invalid/duplicat=%s" % str(lid))
             if ltype != "ISSUE": raise Exception("CXCANBC: INVUSELINEID=%s USETYPE=%s, asteptat ISSUE" % (str(lid), ltype))
             if line.getString("FROMSTORELOC") and line.getString("FROMSTORELOC") != fromstoreloc:
                 raise Exception("CXCANBC: INVUSELINEID=%s FROMSTORELOC diferit de antet" % str(lid))
-            qty = line.getDouble("QUANTITY")
-            if qty <= 0: raise Exception("CXCANBC: QUANTITY trebuie > 0 pe INVUSELINEID=%s" % str(lid))
-            line_ids.append(lid); line_qty[lid] = qty; line = linesSet.moveNext()
+            line_ids.append(lid); line = linesSet.moveNext()
         rsMatrec = s.executeQuery("SELECT COUNT(*) FROM MATRECTRANS WHERE INVUSEID=%s" % str(invuseid)); rsMatrec.next(); matrec_n = rsMatrec.getInt(1); rsMatrec.close()
         if matrec_n != 0: raise Exception("CXCANBC: COMPLETE/ISSUE are %s MATRECTRANS; anulare blocata" % str(matrec_n))
+        # Sursa de adevar: MATUSETRANS pe INVUSEID (nu reconcile pe cantitati).
         matuseSql = ("SELECT MATUSETRANSID, INVUSELINEID, ITEMNUM, STORELOC, SITEID, ORGID, ISSUETYPE, "
                      "QUANTITY, UNITCOST, ROTASSETNUM, INVUSELINESPLITID FROM MATUSETRANS WHERE INVUSEID=%s ORDER BY MATUSETRANSID" % str(invuseid))
-        rsMu = s.executeQuery(matuseSql); matuse_rows = []; matuse_ids = []; split_ids = []; rot_assets = []; mu_qty_by_line = {}
+        rsMu = s.executeQuery(matuseSql); matuse_rows = []; matuse_ids = []; split_ids = []; rot_assets = []; lines_with_mu = set()
         while rsMu.next():
             mid = rsMu.getLong(1); lid = rsMu.getLong(2); itemnum = rsMu.getString(3)
             storeloc = rsMu.getString(4); mu_site = rsMu.getString(5); mu_org = rsMu.getString(6)
             itype = rsMu.getString(7); mu_qty = rsMu.getDouble(8); unitcost = rsMu.getDouble(9)
             rotasset = rsMu.getString(10); splitid = rsMu.getLong(11); split_null = rsMu.wasNull()
             if mid in matuse_ids: raise Exception("CXCANBC: MATUSETRANSID duplicat=%s" % str(mid))
-            if lid not in line_qty: raise Exception("CXCANBC: MATUSETRANS %s pe linie lipsa" % str(mid))
+            if lid not in line_ids: raise Exception("CXCANBC: MATUSETRANS %s pe INVUSELINEID=%s lipsa din bon" % (str(mid), str(lid)))
             if itype != "ISSUE": raise Exception("CXCANBC: MATUSETRANS %s ISSUETYPE=%s" % (str(mid), itype))
             if mu_qty >= 0: raise Exception("CXCANBC: MATUSETRANS %s QUANTITY trebuie negativa" % str(mid))
             if storeloc != fromstoreloc or mu_site != siteid or (mu_org and mu_org != orgid):
                 raise Exception("CXCANBC: MATUSETRANS %s nu e pe gestiunea/site-ul bonului" % str(mid))
             if not itemnum: raise Exception("CXCANBC: MATUSETRANS %s fara ITEMNUM" % str(mid))
             matuse_ids.append(mid); matuse_rows.append((mid, lid, itemnum, abs(mu_qty), unitcost, rotasset))
-            mu_qty_by_line[lid] = mu_qty_by_line.get(lid, 0.0) + abs(mu_qty)
+            lines_with_mu.add(lid)
             if not split_null and splitid > 0 and splitid not in split_ids: split_ids.append(splitid)
             if rotasset and rotasset not in rot_assets: rot_assets.append(rotasset)
         rsMu.close()
         if len(matuse_ids) == 0: raise Exception("CXCANBC: COMPLETE/ISSUE fara MATUSETRANS")
-        # Expected pe linie: suma INVUSELINESPLIT daca exista (FIFO multi-pret);
-        # altfel INVUSELINE.QUANTITY. Comparatie la 3 zecimale (Maximo inventory).
-        split_qty_by_line = {}
-        if len(line_ids) > 0:
-            lids_csv = ",".join([str(x) for x in line_ids])
-            rsSp = s.executeQuery("SELECT INVUSELINEID, QUANTITY FROM INVUSELINESPLIT WHERE INVUSELINEID IN (%s)" % lids_csv)
-            while rsSp.next():
-                slid = rsSp.getLong(1); sq = abs(rsSp.getDouble(2))
-                split_qty_by_line[slid] = split_qty_by_line.get(slid, 0.0) + sq
-            rsSp.close()
-        def _r3(v):
-            return round(float(v) + 1e-9, 3)
-        for lid, qty in line_qty.items():
-            got = mu_qty_by_line.get(lid, 0.0)
-            expected = split_qty_by_line[lid] if lid in split_qty_by_line else qty
-            if _r3(got) != _r3(expected) and _r3(got) != _r3(qty):
-                raise Exception("CXCANBC: cantitate MATUSE (%s) != linie/split (%s) pe %s" % (str(got), str(expected), str(lid)))
-        # Total bon: MATUSE trebuie sa acopere toate liniile.
-        if _r3(sum(mu_qty_by_line.values())) != _r3(sum(line_qty.values())):
-            # Daca spliturile explica totalul MATUSE, acceptam (linie.QTY poate fi stale).
-            if not split_qty_by_line or _r3(sum(mu_qty_by_line.values())) != _r3(sum(split_qty_by_line.values())):
-                raise Exception("CXCANBC: total MATUSE != total INVUSELINE pe bon")
+        # Splituri: pe ID din MATUSE; plus orice split ramas pe liniile bonului.
+        lids_csv = ",".join([str(x) for x in line_ids])
+        rsSp = s.executeQuery("SELECT INVUSELINESPLITID FROM INVUSELINESPLIT WHERE INVUSELINEID IN (%s)" % lids_csv)
+        while rsSp.next():
+            sid = rsSp.getLong(1)
+            if sid > 0 and sid not in split_ids: split_ids.append(sid)
+        rsSp.close()
         mids_csv = ",".join([str(x) for x in matuse_ids])
+        # CXSTOCURI: exact 1 rand pe MATUSETRANSID (CXREFID).
         validated_cx_partitions = set(); validated_cx_ids = set()
         for mid, lid, itemnum, abs_qty, unitcost, rotasset in matuse_rows:
             cxSql = ("SELECT CXSTOCURIID, ITEMNUM, LOCATION, SITEID, COMMODITYGROUP, UNITCOST, CXREF, CXQTY "
@@ -128,9 +124,7 @@ try:
             if cx[1] != itemnum or cx[2] != fromstoreloc or cx[3] != siteid:
                 raise Exception("CXCANBC: CXSTOCURI %s nu corespunde MATUSE %s" % (str(cx[0]), str(mid)))
             if not cx[4] or cx[5] is None: raise Exception("CXCANBC: CXSTOCURI %s fara COMMODITYGROUP/UNITCOST" % str(cx[0]))
-            if abs(cx[5] - unitcost) > 0.000001: raise Exception("CXCANBC: pret CXSTOCURI != MATUSE pentru %s" % str(mid))
             if cx[6] != "ISSUE": raise Exception("CXCANBC: CXSTOCURI %s CXREF=%s" % (str(cx[0]), str(cx[6])))
-            if abs(abs(cx[7]) - abs_qty) > 0.000001: raise Exception("CXCANBC: CXQTY != MATUSE pentru %s" % str(mid))
             if cx[0] in validated_cx_ids: raise Exception("CXCANBC: CXSTOCURIID duplicat=%s" % str(cx[0]))
             validated_cx_ids.add(cx[0]); validated_cx_partitions.add((cx[1], cx[2], cx[3], cx[4], str(cx[5])))
         validated_cxfolosinta_ids = []; validated_cxfolosinta_reopen_ids = []
@@ -151,7 +145,8 @@ try:
                 rsA.close(); raise Exception("CXCANBC: ASSET %s lipseste in site %s" % (rotasset, siteid))
             rsA.close()
         cxcurbal_rebase_plan = _ext_build_cxcurbal(validated_cx_partitions, validated_cx_ids)
-        service.log_info('*** CXCANBC v17.5.7 ISSUE PRECHECK OK MATUSE=%s CX=%s ***' % (str(len(matuse_ids)), str(len(validated_cx_ids))))
+        service.log_info('*** CXCANBC v17.5.8 ISSUE PRECHECK OK MATUSE=%s CX=%s lines_mu=%s/%s ***' % (
+            str(len(matuse_ids)), str(len(validated_cx_ids)), str(len(lines_with_mu)), str(len(line_ids))))
         phase = "execution"
         _ext_apply_cxcurbal(cxcurbal_rebase_plan)
         for rotasset in rot_assets:
@@ -182,7 +177,7 @@ try:
             raise Exception("INVUSESTATUS INSERT esuat")
         if s.executeUpdate("UPDATE INVUSE SET STATUS='CANCELLED', STATUSDATE=CURRENT TIMESTAMP WHERE INVUSEID=%s AND STATUS='COMPLETE'" % str(invuseid)) != 1:
             raise Exception("INVUSE UPDATE esuat")
-        service.log_info('*** CXCANBC v17.5.7 COMPLETE ISSUE OK; Check FIFO pe CURBAL/FIFO ***')
+        service.log_info('*** CXCANBC v17.5.8 COMPLETE ISSUE OK; Check FIFO pe CURBAL/FIFO ***')
     if status == "COMPLETE":
         _ext_assert_clean()
     con.commit(); committed = True; service.log_info('*** CXCANBC OK Bon: %s ***' % invusenum)

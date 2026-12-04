@@ -194,6 +194,7 @@ if _dispatch == "cancelled":
 elif _dispatch == "assert_clean":
     leftover_summary = assert_no_leftovers(stmt, invuseid, _invusenum, _siteid)
 elif _dispatch == "build_cxcurbal":
+    # Asignarea in binding actualizeaza HashMap-ul apelantului (invokeScript poate returna None).
     cxcurbal_plan = build_cxcurbal_rebase_plan(stmt, partitions, target_ids)
 elif _dispatch == "apply_cxcurbal":
     apply_cxcurbal_rebase_plan(stmt, cxcurbal_plan)
