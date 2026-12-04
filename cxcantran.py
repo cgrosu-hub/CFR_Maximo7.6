@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.15 - fara UPDATE pe INVBALANCES (Check FIFO manual)
+# VERSION:              3.0.16 - ASCII only in mesaje (fix ascii codec Jython)
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -16,7 +16,7 @@
 # Se foloseste data documentului de intrare/INITIAL, conform regulii
 # aprobate. Nu pretindem recuperarea datei native a unui strat sters.
 # O sursa ambigua, receptiile, retururile sau dependentele blocheaza.
-# INVBALANCES.CURBAL: nu se actualizeaza aici; aliniază manual cu Check FIFO
+# INVBALANCES.CURBAL: nu se actualizeaza aici; aliniaza manual cu Check FIFO
 # pe sursa si destinatie dupa anulare.
 #
 # MODURI:
@@ -32,7 +32,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.15"
+VERSION = "3.0.16"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -616,7 +616,7 @@ def plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, rec
         selected = [r for r in moves.values() if text(r["ITEMNUM"]) == item]
         require(all(text(r["RECEIVEDUNIT"]) == text(inv[0].get("ISSUEUNIT")) for r in selected),
                 "Unitatea tranzactiei difera de unitatea inventarului pentru articolul " + item)
-        # ponytail: CURBAL nu se atinge aici — aliniază manual cu Check FIFO dupa anulare.
+        # ponytail: CURBAL nu se atinge aici - aliniaza manual cu Check FIFO dupa anulare.
     mids = set(moves)
     known = (mids | set(ident(r, "MATRECTRANSID") for r in data["receipts"]) |
              set(ident(r, "MATRECTRANSID") for r in data["returns"]) |
@@ -698,7 +698,7 @@ def rotating_origin(data, rot, item, source, site, unitcost):
             if matched:
                 hits = matched
     if len(hits) > 1:
-        # Ultima receptie cu acelasi pret — nu alegem un pret diferit.
+        # Ultima receptie cu acelasi pret - nu alegem un pret diferit.
         latest = max(ident(r, "MATRECTRANSID") for r in hits)
         hits = [r for r in hits if ident(r, "MATRECTRANSID") == latest]
     require(len(hits) == 1,
@@ -819,7 +819,7 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
                 require(from_loc == to_loc and from_site == to_site,
                         "FIFO %s nu este in destinatia receptiei." % layers[0]["INVLIFOFIFOCOSTID"])
         elif not layers:
-            # Stratul nu mai indica SHIPRECEIPT/TRANSFER holding — deja reancorat.
+            # Stratul nu mai indica SHIPRECEIPT/TRANSFER holding - deja reancorat.
             if rot:
                 at_source = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and
                              text(a["SITEID"]) == site and text(a["LOCATION"]) == source]
@@ -1076,7 +1076,7 @@ def validate(data, ctx):
                 assettrans_delete=[], value=unicode(total(data["transfers"], "LINECOST")), split_map=split_map,
                 received=received, returned=bool(data["returns"]))
     plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, received)
-    # CURBAL sursa/destinatie: niciodata din CXCANTRAN — Check FIFO manual.
+    # CURBAL sursa/destinatie: niciodata din CXCANTRAN - Check FIFO manual.
     plan["balances"] = []
     if data["returns"]:
         plan_receipts(data, plan, moves, lines, source, site, apply_stock=False)
@@ -1106,7 +1106,7 @@ def audit_document(data, plan, restored, user, operation_id):
     payload = dict(marker=plan["marker"], version=VERSION, operation=operation_id, user=user,
         final_status="CANCELLED", fifo_rule="MUTARE_LOCATIE_SAU_RECONSTRUCTIE_SursaUnica",
         new_fifo=restored, before=before, restoration_plan=plan,
-        journal_followup="INVBALANCES.CURBAL aliniază manual cu Check FIFO pe sursa/destinatie.")
+        journal_followup="INVBALANCES.CURBAL aliniaza manual cu Check FIFO pe sursa/destinatie.")
     document = ((old + "\n") if old else "") + plan["marker"] + "_BEGIN\n" + json_text(payload) + "\n" + plan["marker"] + "_END"
     require(len(document) < MAX_AUDIT, "Audit peste limita pentru aceasta operatie.")
     return document, language, choices
@@ -1304,7 +1304,7 @@ def summary(ctx, data, plan, executed):
     lines = [title, "Linii: %s; miscari: %s; expedieri: %s; FIFO noi: %s; FIFO mutate: %s; splituri: %s." %
              (len(data["lines"]), len(data["mtr"]), len(data["shipments"]), len(plan["restoration"]),
               len(plan.get("fifo_moves", [])), len(data["splits"]))]
-    lines.append("INVBALANCES.CURBAL: neschimbat aici; aliniază cu Check FIFO pe sursa si destinatie.")
+    lines.append("INVBALANCES.CURBAL: neschimbat aici; aliniaza cu Check FIFO pe sursa si destinatie.")
     if plan.get("returned"):
         receipt = "COMPLETE cu retur integral. FIFO raman; se sterg si SHIPRETURN."
     elif plan.get("received"):
