@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.7 - transfer intre site-uri: SITEID poate fi destinatia
+# VERSION:              3.0.8 - TRANSFER din HOLDING dupa SHIPRECEIPT (rotative)
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.7"
+VERSION = "3.0.8"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -293,14 +293,18 @@ def collect(db, ctx, lock=False, scope=None):
         transfers = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPTRANSFER"]
         receipts_rows = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRECEIPT"]
         return_rows = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRETURN"]
-        require(transfers and len(transfers) + len(receipts_rows) + len(return_rows) == len(data["mtr"]),
-                "Exista alt tip decat SHIPTRANSFER/SHIPRECEIPT/SHIPRETURN sau nu exista expediere.")
+        holding_rows = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "TRANSFER"]
+        require(transfers and len(transfers) + len(receipts_rows) + len(return_rows) + len(holding_rows) == len(data["mtr"]),
+                "Exista alt tip decat SHIPTRANSFER/SHIPRECEIPT/SHIPRETURN/TRANSFER sau nu exista expediere.")
         require(all(ident(r, "INVUSEID") == ctx["id"] for r in transfers + receipts_rows),
                 "Exista o miscare MATRECTRANS a altui bon.")
-        require(all(text(r.get("FROMSITEID")) == ctx["site"] for r in data["mtr"]),
+        require(all(blank(r.get("INVUSEID")) or ident(r, "INVUSEID") == ctx["id"] for r in holding_rows),
+                "TRANSFER holding apartine altui bon.")
+        require(all(text(r.get("FROMSITEID")) == ctx["site"] for r in transfers + receipts_rows + return_rows),
                 "FROMSITEID difera de site-ul bonului.")
         if text(h["RECEIPTS"]) == "NONE":
-            require(not receipts_rows and not return_rows, "RECEIPTS=NONE dar exista SHIPRECEIPT sau SHIPRETURN.")
+            require(not receipts_rows and not return_rows and not holding_rows,
+                    "RECEIPTS=NONE dar exista SHIPRECEIPT, SHIPRETURN sau TRANSFER.")
         else:
             require(len(receipts_rows) == len(transfers),
                     "RECEIPTS=COMPLETE dar SHIPRECEIPT (%s) difera de SHIPTRANSFER (%s)."
@@ -308,6 +312,9 @@ def collect(db, ctx, lock=False, scope=None):
             require(not return_rows or len(return_rows) == len(receipts_rows),
                     "Returul nu acopera exact receptiile: %s SHIPRETURN, %s SHIPRECEIPT."
                     % (len(return_rows), len(receipts_rows)))
+            require(not holding_rows or len(holding_rows) == len(receipts_rows),
+                    "TRANSFER holding (%s) nu acopera exact receptiile (%s)."
+                    % (len(holding_rows), len(receipts_rows)))
         require(all(not blank(r.get("ACTUALDATE")) and not blank(r.get("TRANSDATE")) for r in data["mtr"]),
                 "O miscare nu are data documentului/postarii.")
         itemsets = set(text(r["ITEMSETID"]) for r in data["lines"])
@@ -318,11 +325,14 @@ def collect(db, ctx, lock=False, scope=None):
             to_site = text(line.get("TOSITEID")) or ctx["site"]
             combinations.add((text(line["ITEMNUM"]), text(line["ITEMSETID"]), ctx["site"], text(line["FROMSTORELOC"])))
             combinations.add((text(line["ITEMNUM"]), text(line["ITEMSETID"]), to_site, text(line["TOSTORELOC"])))
-        for rec in receipts_rows:
+        for rec in receipts_rows + holding_rows:
             if blank(rec.get("TOSTORELOC")) or blank(rec.get("ITEMNUM")):
                 continue
             rec_site = text(rec.get("SITEID")) or ctx["site"]
             combinations.add((text(rec["ITEMNUM"]), text(rec.get("ITEMSETID")) or list(itemsets)[0], rec_site, text(rec["TOSTORELOC"])))
+            if not blank(rec.get("FROMSTORELOC")):
+                from_site = text(rec.get("FROMSITEID")) or rec_site
+                combinations.add((text(rec["ITEMNUM"]), text(rec.get("ITEMSETID")) or list(itemsets)[0], from_site, text(rec["FROMSTORELOC"])))
         scope.update(itemset=list(itemsets)[0], items=sorted(set(text(r["ITEMNUM"]) for r in data["lines"])),
                      combinations=sorted(combinations),
                      cost_pairs=sorted(set((text(r["ITEMNUM"]), unicode(number(r["UNITCOST"]))) for r in data["mtr"])),
@@ -376,6 +386,7 @@ def collect(db, ctx, lock=False, scope=None):
     data["transfers"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPTRANSFER"]
     data["receipts"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRECEIPT"]
     data["returns"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "SHIPRETURN"]
+    data["holding"] = [r for r in data["mtr"] if text(r["ISSUETYPE"]) == "TRANSFER"]
     rot_names = sorted(set(text(r.get("ROTASSETNUM")) for r in data["mtr"] if not blank(r.get("ROTASSETNUM"))))
     rot_sites = sorted(set([ctx["site"]] + [text(r.get("SITEID")) or ctx["site"] for r in data["mtr"]] +
                            [text(r.get("TOSITEID")) or ctx["site"] for r in data["lines"]]))
@@ -658,12 +669,59 @@ def destination_site(line, site, receipts):
     return site
 
 
+def pair_holding_moves(data, lines, source):
+    # Dupa SHIPRECEIPT in HOLDING, Maximo muta stocul cu TRANSFER in gestiunea finala.
+    holdings = data.get("holding") or []
+    if not holdings:
+        return {}
+    locations = dict(((text(r["SITEID"]), text(r["LOCATION"])), r) for r in data["locations"])
+    used = set()
+    pairs = {}
+    for rec in data["receipts"]:
+        rid = ident(rec, "MATRECTRANSID")
+        line = lines[ident(rec, "INVUSELINEID")]
+        to_loc = text(line["TOSTORELOC"])
+        hold_loc = text(rec["TOSTORELOC"])
+        require(hold_loc and hold_loc not in (source, to_loc),
+                "SHIPRECEIPT %s nu are locatie HOLDING distincta." % rid)
+        hold_site = text(rec.get("SITEID"))
+        hold_row = locations.get((hold_site, hold_loc))
+        require(hold_row is not None and text(hold_row.get("TYPE")) == "HOLDING",
+                "Locatia %s/%s nu este HOLDING pentru receptia %s." % (hold_site, hold_loc, rid))
+        by_ref = [h for h in holdings if not blank(h.get("RECEIPTREF")) and ident(h, "RECEIPTREF") == rid]
+        candidates = by_ref
+        if not candidates:
+            candidates = []
+            for h in holdings:
+                if ident(h, "MATRECTRANSID") in used:
+                    continue
+                if (ident(h, "INVUSELINEID") == ident(rec, "INVUSELINEID") and
+                    text(h["FROMSTORELOC"]) == hold_loc and text(h["TOSTORELOC"]) == to_loc and
+                    text(h["ITEMNUM"]) == text(rec["ITEMNUM"]) and equal(h["QUANTITY"], rec["QUANTITY"]) and
+                    equal(h["UNITCOST"], rec["UNITCOST"])):
+                    if not blank(h.get("ROTASSETNUM")) or not blank(rec.get("ROTASSETNUM")):
+                        if text(h.get("ROTASSETNUM")) != text(rec.get("ROTASSETNUM")):
+                            continue
+                    candidates.append(h)
+        require(len(candidates) == 1, "TRANSFER holding neunic pentru SHIPRECEIPT %s (gasite %s)." % (rid, len(candidates)))
+        chosen = candidates[0]
+        require(text(chosen["FROMSTORELOC"]) == hold_loc and text(chosen["TOSTORELOC"]) == to_loc and
+                equal(chosen["QUANTITY"], rec["QUANTITY"]) and equal(chosen["UNITCOST"], rec["UNITCOST"]),
+                "TRANSFER %s nu inchide receptia %s din HOLDING spre destinatie." % (chosen["MATRECTRANSID"], rid))
+        used.add(ident(chosen, "MATRECTRANSID"))
+        pairs[rid] = chosen
+    require(len(used) == len(holdings), "Exista TRANSFER holding fara SHIPRECEIPT pereche.")
+    return pairs
+
+
 def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
     by_transfer = {}
     for rec in data["receipts"]:
         require(not blank(rec.get("RECEIPTREF")), "SHIPRECEIPT fara RECEIPTREF: %s." % rec["MATRECTRANSID"])
         by_transfer.setdefault(ident(rec, "RECEIPTREF"), []).append(rec)
     require(set(by_transfer) == set(moves), "SHIPRECEIPT nu acopera exact expedierile bonului.")
+    holding_pairs = pair_holding_moves(data, lines, source)
+    plan["holding_pairs"] = holding_pairs
     for mid, move in moves.items():
         pair = by_transfer[mid]
         require(len(pair) == 1, "Mai multe SHIPRECEIPT pentru SHIPTRANSFER %s." % mid)
@@ -671,21 +729,35 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
         line = lines[ident(move, "INVUSELINEID")]
         to_site = destination_site(line, site, data["receipts"])
         to_loc = text(line["TOSTORELOC"])
+        hold = holding_pairs.get(ident(rec, "MATRECTRANSID"))
+        rec_dest = text(hold["FROMSTORELOC"]) if hold else to_loc
         require(text(rec["ITEMNUM"]) == text(move["ITEMNUM"]) and equal(rec["QUANTITY"], move["QUANTITY"]) and
                 equal(rec["UNITCOST"], move["UNITCOST"]) and text(rec["FROMSTORELOC"]) == source and
-                text(rec["TOSTORELOC"]) == to_loc and text(rec["SITEID"]) == to_site,
+                text(rec["TOSTORELOC"]) == rec_dest,
                 "SHIPRECEIPT %s nu corespunde expedierii %s." % (rec["MATRECTRANSID"], mid))
+        if hold:
+            require(text(hold["TOSTORELOC"]) == to_loc,
+                    "TRANSFER holding %s nu ajunge in destinatia liniei." % hold["MATRECTRANSID"])
+            # SHIPRECEIPT.SITEID e pe HOLDING; TRANSFER.SITEID e pe destinatia finala.
+            require(text(rec["SITEID"]) in (text(hold.get("SITEID")), text(hold.get("FROMSITEID")), to_site),
+                    "SHIPRECEIPT %s are site neconform pe HOLDING." % rec["MATRECTRANSID"])
+            to_site = text(hold.get("SITEID")) or to_site
+        else:
+            require(text(rec["SITEID"]) == to_site, "SHIPRECEIPT %s nu corespunde expedierii %s." % (rec["MATRECTRANSID"], mid))
         related = [r for r in data["journal"] if ident(r, "CXREFID") == ident(rec, "MATRECTRANSID")]
         require(len(related) == 1 and text(related[0]["CXREF"]) == "SHIPRECEIPT" and text(related[0]["LOCATION"]) == to_loc and
-                text(related[0]["SITEID"]) == to_site and equal(related[0]["CXQTY"], rec["QUANTITY"]),
+                equal(related[0]["CXQTY"], rec["QUANTITY"]),
                 "Jurnalul SHIPRECEIPT nu corespunde pentru %s." % rec["MATRECTRANSID"])
         if not apply_stock:
             continue
+        layer_refs = [ident(rec, "MATRECTRANSID")]
+        if hold:
+            layer_refs.append(ident(hold, "MATRECTRANSID"))
         layers = [r for r in data["fifo"] if text(r.get("REFOBJECT")) == "MATRECTRANS" and not blank(r.get("REFOBJECTID")) and
-                  ident(r, "REFOBJECTID") == ident(rec, "MATRECTRANSID")]
+                  ident(r, "REFOBJECTID") in layer_refs]
         require(layers and equal(total(layers, "QUANTITY"), rec["QUANTITY"]),
                 "FIFO destinatie lipsa sau incomplet pentru SHIPRECEIPT %s. Nu stergem un strat comun." % rec["MATRECTRANSID"])
-        rot = text(move.get("ROTASSETNUM")) or text(rec.get("ROTASSETNUM"))
+        rot = text(move.get("ROTASSETNUM")) or text(rec.get("ROTASSETNUM")) or (text(hold.get("ROTASSETNUM")) if hold else None)
         origin_id = None
         if rot:
             require(equal(rec["QUANTITY"], "1") and len(layers) == 1, "Rotativul %s nu are un singur FIFO qty=1." % rot)
@@ -874,10 +946,14 @@ def validate(data, ctx):
         to_site = destination_site(line, site, data["receipts"])
         paired = [r for r in data["receipts"] if ident(r, "RECEIPTREF") == mid]
         ref_ok = blank(move.get("RECEIPTREF")) or (len(paired) == 1 and ident(move, "RECEIPTREF") == ident(paired[0], "MATRECTRANSID"))
+        # Cu HOLDING: SHIPTRANSFER poate indica destinatia finala sau HOLDING-ul receptiei.
+        route_to = set([text(line["TOSTORELOC"])])
+        if paired:
+            route_to.add(text(paired[0]["TOSTORELOC"]))
         require(text(move["ISSUETYPE"]) == "SHIPTRANSFER" and ref_ok and
                 text(move["ITEMNUM"]) == text(line["ITEMNUM"]) and text(move["ITEMSETID"]) == scope["itemset"] and
                 text(move["SITEID"]) in (site, to_site) and text(move["FROMSITEID"]) == site and text(move["ORGID"]) == org and
-                text(move["FROMSTORELOC"]) == source and text(move["TOSTORELOC"]) == text(line["TOSTORELOC"]) and
+                text(move["FROMSTORELOC"]) == source and text(move["TOSTORELOC"]) in route_to and
                 number(move["QUANTITY"]).signum() > 0 and number(move["UNITCOST"]).signum() >= 0,
                 "MTR %s nu este o expediere pozitiva conforma rutei bonului." % mid)
         require(all(blank(move.get(k)) for k in ("FROMBIN", "FROMLOT", "FROMCONDITIONCODE")),
@@ -901,8 +977,12 @@ def validate(data, ctx):
     for group in groups.values():
         row, line = group["row"], lines[ident(group["row"], "INVUSELINEID")]
         to_site = destination_site(line, site, data["receipts"])
+        ship_to = set([text(line["TOSTORELOC"])])
+        for rec in data["receipts"]:
+            if ident(rec, "INVUSELINEID") == ident(line, "INVUSELINEID"):
+                ship_to.add(text(rec["TOSTORELOC"]))
         require(text(row["SITEID"]) in (site, to_site) and text(row["FROMSITEID"]) == site and text(row["ORGID"]) == org and
-                text(row["FROMSTORELOC"]) == source and text(row["TOSTORELOC"]) == text(line["TOSTORELOC"]) and
+                text(row["FROMSTORELOC"]) == source and text(row["TOSTORELOC"]) in ship_to and
                 text(row["ITEMNUM"]) == text(line["ITEMNUM"]) and text(row["ITEMSETID"]) == scope["itemset"] and
                 blank(row.get("RECTRANSID")), "Linie de expediere cu ruta/articol/receptie neconforma.")
     for mid, move in moves.items():
