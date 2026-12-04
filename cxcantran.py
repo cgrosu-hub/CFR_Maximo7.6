@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.4 - sterge INVTRANS de transfer, nu blocheaza anularea
+# VERSION:              3.0.5 - INSERTITEM de pe transfer se sterge odata cu tranzactia
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.4"
+VERSION = "3.0.5"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -761,7 +761,7 @@ def plan_invtrans(data, plan):
         parent = parents.get(mid)
         require(parent is not None, "INVTRANS %s nu apartine bonului." % row["INVTRANSID"])
         kind = text(row.get("TRANSTYPE"))
-        require(kind in ("TRANSFER", "SHIPTRANSFER", "SHIPRECEIPT"),
+        require(kind in ("TRANSFER", "SHIPTRANSFER", "SHIPRECEIPT", "INSERTITEM"),
                 "INVTRANS %s are tipul %s; nu stergem ajustari de stoc." % (row["INVTRANSID"], kind))
         require(text(row.get("ITEMNUM")) == text(parent["ITEMNUM"]) and text(row.get("ORGID")) == text(parent["ORGID"]),
                 "INVTRANS %s nu corespunde articolului tranzactiei." % row["INVTRANSID"])
@@ -769,8 +769,11 @@ def plan_invtrans(data, plan):
         require(loc in (text(parent.get("FROMSTORELOC")), text(parent.get("TOSTORELOC"))) and
                 text(row.get("SITEID")) in (text(parent.get("SITEID")), text(parent.get("FROMSITEID"))),
                 "INVTRANS %s nu este pe ruta transferului." % row["INVTRANSID"])
-        require(number(row["QUANTITY"]).abs().compareTo(number(parent["QUANTITY"]).abs()) == 0,
-                "INVTRANS %s are alta cantitate decat tranzactia %s." % (row["INVTRANSID"], mid))
+        row_qty = number(row["QUANTITY"]).abs()
+        # INSERTITEM cu cantitate 0 doar inregistreaza articolul in gestiune.
+        if not (kind == "INSERTITEM" and row_qty.signum() == 0):
+            require(row_qty.compareTo(number(parent["QUANTITY"]).abs()) == 0,
+                    "INVTRANS %s are alta cantitate decat tranzactia %s." % (row["INVTRANSID"], mid))
         require(all(blank(row.get(k)) for k in ("BINNUM", "LOTNUM", "CONDITIONCODE")),
                 "INVTRANS %s are bin/lot/condition." % row["INVTRANSID"])
         require(blank(row.get("CONSIGNMENT")) or equal(row.get("CONSIGNMENT"), "0"),
@@ -779,7 +782,8 @@ def plan_invtrans(data, plan):
                 "INVTRANS %s este trimis catre EBS." % row["INVTRANSID"])
         grouped.setdefault(mid, []).append(row)
     for mid, rows in grouped.items():
-        require(len(rows) <= 2 and len(set(text(r.get("STORELOC")) for r in rows)) == len(rows),
+        keys = set((text(r.get("TRANSTYPE")), text(r.get("STORELOC"))) for r in rows)
+        require(len(rows) <= 2 and len(keys) == len(rows),
                 "INVTRANS duplicat pentru tranzactia %s." % mid)
     require(not data["invtrans_journal"], "INVTRANS are jurnal CXSTOCURI; nu stergem o ajustare de stoc.")
     own = set(ident(r, "INVTRANSID") for r in data["invtrans"])
