@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.1 - confirmare si refresh: CANCELLED, liniile raman
+# VERSION:              3.0.2 - rotativ: FIFO revenit pe receptia originala a activului
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.1"
+VERSION = "3.0.2"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -370,9 +370,13 @@ def collect(db, ctx, lock=False, scope=None):
             ") AND SITEID IN (" + ",".join("?" for _ in rot_sites) + ")", tuple(rot_names) + tuple(rot_sites))
         data["asset_history"] = db.query("SELECT ASSETTRANSID, ASSETNUM, SITEID, FROMLOC, TOLOC, TRANSTYPE, MATRECTRANSID "
             "FROM ASSETTRANS WHERE ASSETNUM IN (" + ",".join("?" for _ in rot_names) + ")", tuple(rot_names))
+        data["origin_mtr"] = db.query("SELECT MATRECTRANSID, ITEMNUM, ROTASSETNUM, FROMSTORELOC, TOSTORELOC, SITEID, "
+            "ISSUETYPE, INVUSEID, UNITCOST, QUANTITY FROM MATRECTRANS WHERE ROTASSETNUM IN (" +
+            ",".join("?" for _ in rot_names) + ")", tuple(rot_names))
     else:
         data["assets"] = []
         data["asset_history"] = []
+        data["origin_mtr"] = []
     cost_tests = " OR ".join("(ITEMNUM=? AND UNITCOST=?)" for _ in scope["cost_pairs"])
     cost_values = tuple(v for item, price in scope["cost_pairs"] for v in (item, number(price)))
     data["proof_mtr"] = db.query(locked("SELECT * FROM MATRECTRANS WHERE ITEMSETID=? AND SITEID=? AND TOSTORELOC=? "
@@ -616,6 +620,18 @@ def plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, rec
                                             SITEID=site, LOCATION=source))
 
 
+def rotating_origin(data, rot, item, source, site, unitcost):
+    # Stratul FIFO al activului trebuie sa arate din nou spre receptia lui,
+    # nu spre SHIPRECEIPT-ul pe care il stergem.
+    own = set(ident(r, "MATRECTRANSID") for r in data["mtr"])
+    hits = [r for r in data["origin_mtr"] if text(r.get("ROTASSETNUM")) == rot and text(r.get("ITEMNUM")) == item and
+            text(r.get("TOSTORELOC")) == source and text(r.get("SITEID")) == site and
+            ident(r, "MATRECTRANSID") not in own and blank(r.get("INVUSEID"))]
+    require(len(hits) == 1 and equal(hits[0]["UNITCOST"], unitcost) and equal(hits[0]["QUANTITY"], "1"),
+            "Receptia originala a activului %s in %s nu este unica (gasite %s)." % (rot, source, len(hits)))
+    return ident(hits[0], "MATRECTRANSID")
+
+
 def plan_receipts(data, plan, moves, lines, source, site):
     by_transfer = {}
     for rec in data["receipts"]:
@@ -642,13 +658,16 @@ def plan_receipts(data, plan, moves, lines, source, site):
         require(layers and equal(total(layers, "QUANTITY"), rec["QUANTITY"]),
                 "FIFO destinatie lipsa sau incomplet pentru SHIPRECEIPT %s. Nu stergem un strat comun." % rec["MATRECTRANSID"])
         rot = text(move.get("ROTASSETNUM")) or text(rec.get("ROTASSETNUM"))
+        origin_id = None
         if rot:
             require(equal(rec["QUANTITY"], "1") and len(layers) == 1, "Rotativul %s nu are un singur FIFO qty=1." % rot)
+            origin_id = rotating_origin(data, rot, text(move["ITEMNUM"]), source, site, move["UNITCOST"])
         for layer in layers:
             require(text(layer["LOCATION"]) == to_loc and text(layer["SITEID"]) == to_site,
                     "FIFO %s nu este in destinatia receptiei." % layer["INVLIFOFIFOCOSTID"])
             plan["fifo_moves"].append(dict(ID=ident(layer, "INVLIFOFIFOCOSTID"), ROWSTAMP=layer["ROWSTAMP"],
-                                            LOCATION=source, SITEID=site, FROM_LOCATION=to_loc, FROM_SITE=to_site))
+                                            LOCATION=source, SITEID=site, FROM_LOCATION=to_loc, FROM_SITE=to_site,
+                                            REFOBJECTID=origin_id))
         if rot:
             hits = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and text(a["SITEID"]) == to_site]
             require(len(hits) == 1 and text(hits[0]["LOCATION"]) == to_loc, "Activul %s nu este in destinatia %s." % (rot, to_loc))
@@ -795,9 +814,15 @@ def status_memo(operation_id):
 def apply(db, ctx, data, plan, user, operation_id):
     restored = []
     for move in plan.get("fifo_moves", []):
-        db.write("UPDATE INVLIFOFIFOCOST SET LOCATION=?, SITEID=? WHERE INVLIFOFIFOCOSTID=? "
-                 "AND LOCATION=? AND SITEID=? AND ROWSTAMP=?",
-                 (move["LOCATION"], move["SITEID"], move["ID"], move["FROM_LOCATION"], move["FROM_SITE"], number(move["ROWSTAMP"])), 1)
+        if move.get("REFOBJECTID"):
+            db.write("UPDATE INVLIFOFIFOCOST SET LOCATION=?, SITEID=?, REFOBJECT='MATRECTRANS', REFOBJECTID=? "
+                     "WHERE INVLIFOFIFOCOSTID=? AND LOCATION=? AND SITEID=? AND ROWSTAMP=?",
+                     (move["LOCATION"], move["SITEID"], move["REFOBJECTID"], move["ID"],
+                      move["FROM_LOCATION"], move["FROM_SITE"], number(move["ROWSTAMP"])), 1)
+        else:
+            db.write("UPDATE INVLIFOFIFOCOST SET LOCATION=?, SITEID=? WHERE INVLIFOFIFOCOSTID=? "
+                     "AND LOCATION=? AND SITEID=? AND ROWSTAMP=?",
+                     (move["LOCATION"], move["SITEID"], move["ID"], move["FROM_LOCATION"], move["FROM_SITE"], number(move["ROWSTAMP"])), 1)
     for asset in plan.get("assets", []):
         db.write("UPDATE ASSET SET LOCATION=?, SITEID=? WHERE ASSETNUM=? AND SITEID=? AND LOCATION=?",
                  (asset["LOCATION"], asset["SITEID"], asset["ASSETNUM"], asset["FROM_SITE"], asset["FROM_LOCATION"]), 1)
@@ -900,6 +925,9 @@ def verify(db, ctx, before, plan, restored):
         row = after_fifo.get(move["ID"])
         require(row is not None and text(row["LOCATION"]) == move["LOCATION"] and text(row["SITEID"]) == move["SITEID"],
                 "FIFO %s nu a fost mutat in sursa." % move["ID"])
+        if move.get("REFOBJECTID"):
+            require(text(row.get("REFOBJECT")) == "MATRECTRANS" and ident(row, "REFOBJECTID") == move["REFOBJECTID"],
+                    "FIFO %s nu a revenit pe receptia originala a activului." % move["ID"])
     same_rows(before["proof_fifo"], [r for r in after["proof_fifo"] if ident(r, "INVLIFOFIFOCOSTID") not in newids], "INVLIFOFIFOCOSTID")
     created = rowmap([r for r in after["fifo"] if ident(r, "INVLIFOFIFOCOSTID") in newids], "INVLIFOFIFOCOSTID")
     require(set(created) == newids and len(created) == len(plan["restoration"]), "Straturi lipsa sau duplicate.")
