@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.19 - library CXCANTRANEXT (Mark invalid)
+# VERSION:              3.0.20 - destination_site in main (fix NameError)
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 # REGULA FIFO:
 # INVBALANCES.CURBAL: nu se actualizeaza aici; aliniaza manual cu Check FIFO
@@ -19,7 +19,7 @@ from java.math import BigDecimal, RoundingMode
 from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
-VERSION = "3.0.19"
+VERSION = "3.0.20"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -43,6 +43,14 @@ def number(value):
     return BigDecimal(unicode(value))
 def equal(a, b):
     return number(a).compareTo(number(b)) == 0
+def destination_site(line, site, receipts):
+    declared = text(line.get("TOSITEID"))
+    if declared:
+        return declared
+    found = set(text(r.get("SITEID")) for r in receipts if ident(r, "INVUSELINEID") == ident(line, "INVUSELINEID") and not blank(r.get("SITEID")))
+    if len(found) == 1:
+        return list(found)[0]
+    return site
 def total(rows, field):
     result = ZERO
     for row in rows:
