@@ -2,14 +2,14 @@
 #
 #   CXCANBC script - INVUSE
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5.3 DRAFT - INVUSELINESPLIT via MAT*.INVUSELINESPLITID
+#   Version: 17.5.4 - CXFOLOSINTA doar UPDATE (fara DELETE)
 #   Launchpoint: Buton CXCANBC de pe Bon Consum (INVUSE)
 #   Anulare Bon Consum / Transfer CFR
 #   Library: CXCANBCEXT (fara launch point) via service.invokeScript
 #   v17.5 CANCELLED leftovers + postcheck COMPLETE/SHIPPED
 #   v17.5.2: sterge INVUSELINESPLIT pe COMPLETE/SHIPPED/CANCELLED leftovers
 #   v17.5.3: splituri gasite prin MATUSETRANS/MATRECTRANS.INVUSELINESPLITID
-#            (nu INVUSELINE.INVUSEID)
+#   v17.5.4: CXFOLOSINTA dest se inchide prin UPDATE, nu DELETE
 #
 ###############################################
 from psdi.server import MXServer
@@ -328,7 +328,7 @@ try:
             #   2) UPDATE INVLIFOFIFOCOST: LOCATION->FROMSTORELOC (fara provenienta,
             #      fara DELETE/INSERT FIFO)
             #   3a) UPDATE CXFOLOSINTA sursa: REOPEN (NULL CXLADATA/CXREFMBOTO/CXREFIDTO)
-            #   3b) DELETE CXFOLOSINTA dest (CXREFMBO=MATRECTRANS)
+            #   3b) UPDATE CXFOLOSINTA dest: CLOSE (nu stergem niciodata din CXFOLOSINTA)
             #   3c) DELETE ASSETTRANS / CXSTOCURI(x2 pe CXREFID) / MATRECTRANS
             #   4) DELETE INVUSELINESPLIT (INVUSELINE ramane)
             #   5) INSERT INVUSESTATUS CANCELLED + UPDATE INVUSE.STATUS=CANCELLED
@@ -365,11 +365,11 @@ try:
                 service.log_info('*** V17 CXFOLOSINTA REOPEN (clear CXLADATA/CXREFMBOTO/CXREFIDTO) *** ' + cxfolosintaReopen)
                 if s.executeUpdate(cxfolosintaReopen) != len(validated_cxfolosinta_reopen_ids):
                     raise Exception("CXFOLOSINTA REOPEN nu a modificat toate randurile sursa validate")
-            # 3b) DELETE CXFOLOSINTA dest (doar varful lantului, CXREFMBO=MATRECTRANS).
+            # 3b) CLOSE CXFOLOSINTA dest (UPDATE, fara DELETE).
             if len(validated_cxfolosinta_ids) > 0:
-                cxfolosinta_ids_csv = ",".join([str(x) for x in validated_cxfolosinta_ids]); cxfolosintaDelete = ( "DELETE FROM CXFOLOSINTA WHERE CXFOLOSINTAID IN (%s) AND CXREFMBO='MATRECTRANS' AND CXREFID IN (%s) " "AND CXLADATA IS NULL AND CXREFMBOTO IS NULL AND CXREFIDTO IS NULL" % (cxfolosinta_ids_csv, ids_csv) )
-                service.log_info('*** V17 CXFOLOSINTA DEST DELETE *** ' + cxfolosintaDelete)
-                if s.executeUpdate(cxfolosintaDelete) != len(validated_cxfolosinta_ids): raise Exception("CXFOLOSINTA DELETE nu a sters toate randurile dest validate")
+                cxfolosinta_ids_csv = ",".join([str(x) for x in validated_cxfolosinta_ids]); cxfolosintaClose = ( "UPDATE CXFOLOSINTA SET CXLADATA=CURRENT TIMESTAMP, CXREFMBO=NULL, CXREFID=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL " "WHERE CXFOLOSINTAID IN (%s) AND CXREFMBO='MATRECTRANS' AND CXREFID IN (%s) " "AND CXLADATA IS NULL AND CXREFMBOTO IS NULL AND CXREFIDTO IS NULL" % (cxfolosinta_ids_csv, ids_csv) )
+                service.log_info('*** V17.5.4 CXFOLOSINTA DEST CLOSE *** ' + cxfolosintaClose)
+                if s.executeUpdate(cxfolosintaClose) != len(validated_cxfolosinta_ids): raise Exception("CXFOLOSINTA CLOSE nu a actualizat toate randurile dest validate")
             # 3c) ASSETTRANS + CXSTOCURI x2 + MATRECTRANS.
             if len(validated_assettrans_ids) > 0:
                 assettrans_ids_csv = ",".join([str(x) for x in validated_assettrans_ids]); assettransDelete = ( "DELETE FROM ASSETTRANS WHERE ASSETTRANSID IN (%s) AND MATRECTRANSID IN (%s)" % (assettrans_ids_csv, ids_csv) )
@@ -781,11 +781,11 @@ try:
             assettrans_ids_csv = ",".join([str(x) for x in validated_assettrans_ids]); assettransDelete = ( "DELETE FROM ASSETTRANS WHERE ASSETTRANSID IN (%s)" % assettrans_ids_csv ); service.log_info('*** V13.9.1 ASSETTRANS DELETE VALIDATED *** ' + assettransDelete); deleted_assettrans = s.executeUpdate(assettransDelete)
             if deleted_assettrans != len(validated_assettrans_ids):
                 raise Exception( "CXCANBC v13.9.1: ASSETTRANS DELETE a sters %s randuri, asteptat %s" % (str(deleted_assettrans), str(len(validated_assettrans_ids))) )
-        # 4.9 Stergem CXFOLOSINTA validate, legate exact de SHIPRECEIPT.
+        # 4.9 Inchidem CXFOLOSINTA validate (UPDATE, fara DELETE).
         if len(validated_cxfolosinta_ids) > 0:
-            cxfolosinta_ids_csv = ",".join([str(x) for x in validated_cxfolosinta_ids]); cxfolosintaDelete = ( "DELETE FROM CXFOLOSINTA WHERE CXFOLOSINTAID IN (%s)" % cxfolosinta_ids_csv ); service.log_info('*** V13.9.1 CXFOLOSINTA DELETE VALIDATED *** ' + cxfolosintaDelete); deleted_cxfolosinta = s.executeUpdate(cxfolosintaDelete)
-            if deleted_cxfolosinta != len(validated_cxfolosinta_ids):
-                raise Exception( "CXCANBC v13.9.1: CXFOLOSINTA DELETE a sters %s randuri, asteptat %s" % (str(deleted_cxfolosinta), str(len(validated_cxfolosinta_ids))) )
+            cxfolosinta_ids_csv = ",".join([str(x) for x in validated_cxfolosinta_ids]); cxfolosintaClose = ( "UPDATE CXFOLOSINTA SET CXLADATA=CURRENT TIMESTAMP, CXREFMBO=NULL, CXREFID=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL WHERE CXFOLOSINTAID IN (%s) AND CXLADATA IS NULL" % cxfolosinta_ids_csv ); service.log_info('*** V17.5.4 CXFOLOSINTA CLOSE VALIDATED *** ' + cxfolosintaClose); closed_cxfolosinta = s.executeUpdate(cxfolosintaClose)
+            if closed_cxfolosinta != len(validated_cxfolosinta_ids):
+                raise Exception( "CXCANBC v17.5.4: CXFOLOSINTA CLOSE a actualizat %s randuri, asteptat %s" % (str(closed_cxfolosinta), str(len(validated_cxfolosinta_ids))) )
         # 4.10 Stergem doar CXSTOCURI aferente tranzactiilor validate.
         ids_csv = ",".join([str(x) for x in validated_matrectrans_ids]); cxstocuriDelete = ( "DELETE FROM CXSTOCURI WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)" % ids_csv ); service.log_info('*** V13.9.1 CXSTOCURI DELETE VALIDATED *** ' + cxstocuriDelete); deleted_cx = s.executeUpdate(cxstocuriDelete)
         if deleted_cx != len(validated_matrectrans_ids): raise Exception( "CXCANBC v13.9.1: CXSTOCURI DELETE a sters %s randuri, asteptat %s" % (str(deleted_cx), str(len(validated_matrectrans_ids))) )

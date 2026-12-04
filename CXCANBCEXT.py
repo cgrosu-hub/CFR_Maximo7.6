@@ -2,7 +2,7 @@
 #
 #   CXCANBCEXT - library pentru CXCANBC
 #   Author: Cristian Grosu / Irina Prodan
-#   Version: 17.5.3
+#   Version: 17.5.4 - CXFOLOSINTA dest: CLOSE UPDATE, fara DELETE
 #   Fara launch point. Invocare:
 #     ctx = HashMap(); ctx.put("stmt", s); ctx.put("ext_action", "..."); ...
 #     out = service.invokeScript("CXCANBCEXT", ctx)
@@ -16,8 +16,8 @@
 #                     seteaza cxcurbal_plan in context (out.get)
 #     apply_cxcurbal - stmt, cxcurbal_plan
 #
-#   Leftovers (scan/delete): MATUSETRANS, MATRECTRANS, CXSTOCURI,
-#   ASSETTRANS, CXFOLOSINTA dest + REOPEN sursa, INVUSELINESPLIT.
+#   Leftovers: MATUSETRANS, MATRECTRANS, CXSTOCURI,
+#   ASSETTRANS, CXFOLOSINTA dest CLOSE + REOPEN sursa, INVUSELINESPLIT.
 #   INVUSELINESPLIT se leaga prin MAT*.INVUSELINESPLITID (nu prin
 #   INVUSELINE.INVUSEID — coloana nu e folosita/valida in schema CFR).
 #   Fara INVBALANCES / INVLIFOFIFOCOST / ASSET.LOCATION / INVUSELINE.
@@ -74,11 +74,11 @@ def cleanup_cancelled_leftovers(stmt, info):
     if len(matrec_ids) > 0:
         matrec_csv = ",".join([str(x) for x in matrec_ids])
         if info["cxfol_dest_n"] > 0:
-            cxfol_del = ( "DELETE FROM CXFOLOSINTA WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s)" % matrec_csv )
-            service.log_info('*** V17.5 LEFTOVER CXFOLOSINTA DEST DELETE *** ' + cxfol_del)
-            deleted_fol = stmt.executeUpdate(cxfol_del)
-            if deleted_fol != info["cxfol_dest_n"]:
-                raise Exception("V17.5: CXFOLOSINTA DELETE a sters %s, asteptat %s" % (str(deleted_fol), str(info["cxfol_dest_n"])))
+            cxfol_close = ( "UPDATE CXFOLOSINTA SET CXLADATA=CURRENT TIMESTAMP, CXREFMBO=NULL, CXREFID=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL " "WHERE CXREFMBO='MATRECTRANS' AND CXREFID IN (%s) AND CXLADATA IS NULL" % matrec_csv )
+            service.log_info('*** V17.5.4 LEFTOVER CXFOLOSINTA DEST CLOSE *** ' + cxfol_close)
+            closed_fol = stmt.executeUpdate(cxfol_close)
+            if closed_fol != info["cxfol_dest_n"]:
+                raise Exception("V17.5.4: CXFOLOSINTA CLOSE a actualizat %s, asteptat %s" % (str(closed_fol), str(info["cxfol_dest_n"])))
         if info["assettrans_n"] > 0:
             at_del = "DELETE FROM ASSETTRANS WHERE MATRECTRANSID IN (%s)" % matrec_csv
             service.log_info('*** V17.5 LEFTOVER ASSETTRANS DELETE *** ' + at_del)

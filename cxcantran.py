@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.10 - CXFOLOSINTA: redeschide sursa inchisa pe dest (CXFOLOSINTA)
+# VERSION:              3.0.11 - CXFOLOSINTA doar UPDATE; mai multe SHIPMENTLINE pe o linie
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.10"
+VERSION = "3.0.11"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -471,35 +471,39 @@ def match_splits(data):
 
 
 def match_shipments(data, split_map):
+    # O INVUSELINE poate avea mai multe SHIPMENTLINE (ex. qty pe bucata/rotativ).
     shipments = rowmap(data["shipments"], "SHIPMENTID")
     require(bool(shipments), "Expedierea lipseste.")
     groups = {}
     for sl in data["shiplines"]:
         sid = ident(sl, "SHIPMENTID")
         require(sid in shipments, "Linie cu expediere inexistenta.")
-        key = (text(sl["SHIPMENTNUM"]), ident(sl, "INVUSELINEID"))
-        require(key not in groups, "Mai multe linii de expediere pentru aceeasi linie/expediere; structura neacoperita.")
         require(text(sl["SHIPMENTNUM"]) == text(shipments[sid]["SHIPMENTNUM"]), "Numar de expediere neconform.")
+        key = ident(sl, "SHIPMENTLINEID")
         groups[key] = dict(row=sl, moves=[])
     require(set(ident(g["row"], "SHIPMENTID") for g in groups.values()) == set(shipments),
             "Exista antet de expediere fara linii.")
     for row in data["transfers"]:
         mid, lid = ident(row, "MATRECTRANSID"), ident(row, "INVUSELINEID")
-        eligible = [key for key in groups if key[1] == lid]
+        eligible = [key for key, g in groups.items() if ident(g["row"], "INVUSELINEID") == lid and not g["moves"]]
         if not blank(row.get("SHIPMENTNUM")):
-            eligible = [key for key in eligible if key[0] == text(row["SHIPMENTNUM"])]
-        elif len(eligible) > 1 and mid in split_map:
-            eligible = [key for key in eligible if not blank(groups[key]["row"].get("INVUSELINESPLITID")) and
+            eligible = [key for key in eligible if text(groups[key]["row"]["SHIPMENTNUM"]) == text(row["SHIPMENTNUM"])]
+        qty_ok = [key for key in eligible if equal(groups[key]["row"]["SHIPPEDQTY"], row["QUANTITY"])]
+        if qty_ok:
+            eligible = qty_ok
+        if mid in split_map:
+            split_ok = [key for key in eligible if not blank(groups[key]["row"].get("INVUSELINESPLITID")) and
                         ident(groups[key]["row"], "INVUSELINESPLITID") == split_map[mid]]
+            if len(split_ok) == 1:
+                eligible = split_ok
         require(len(eligible) == 1, "Expediere lipsa/ambigua pentru MTR %s." % mid)
         groups[eligible[0]]["moves"].append(row)
     for key, group in groups.items():
         require(group["moves"] and equal(total(group["moves"], "QUANTITY"), group["row"]["SHIPPEDQTY"]),
-                "Cantitatea expedierii nu corespunde miscarilor pentru linia %s." % key[1])
+                "Cantitatea expedierii nu corespunde miscarilor pentru SHIPMENTLINE %s." % key)
         anchor = group["row"].get("INVUSELINESPLITID")
         if not blank(anchor):
-            # Ancora e pe linie; pretul din split poate diferi de MTR (corectie doar in CXSTOCURI).
-            require(any(ident(r, "INVUSELINEID") == key[1] for r in group["moves"]),
+            require(any(ident(r, "INVUSELINEID") == ident(group["row"], "INVUSELINEID") for r in group["moves"]),
                     "Splitul de ancorare al expedierii nu e pe linia miscarilor.")
     return groups
 
@@ -626,8 +630,8 @@ def plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, rec
                     "CXFOLOSINTA %s nu apartine bonului." % row["CXFOLOSINTAID"])
             require(row.get("CXLADATA") is None and blank(row.get("CXREFMBOTO")) and blank(row.get("CXREFIDTO")),
                     "CXFOLOSINTA %s nu mai este varful lantului; anularea este blocata." % row["CXFOLOSINTAID"])
-            # Stergem doar varful creat de acest transfer, nu linia sursa a persoanei.
-            plan["folosinta_delete"].append(row)
+            # Nu stergem: inchidem varful dest prin UPDATE (CXFOLOSINTA ramane).
+            plan["folosinta_close"].append(row)
         elif ref_to == "MATRECTRANS":
             require(not blank(row.get("CXREFIDTO")) and ident(row, "CXREFIDTO") in set(ident(r, "MATRECTRANSID") for r in data["mtr"]),
                     "CXFOLOSINTA sursa %s nu este inchisa de acest bon." % row["CXFOLOSINTAID"])
@@ -1011,7 +1015,7 @@ def validate(data, ctx):
             (text(r.get("REFOBJECT")) == "MATRECTRANS" and not blank(r.get("REFOBJECTID")) and ident(r, "REFOBJECTID") in moves) or
             (text(r.get("REFOBJECT")) == "INVUSELINE" and not blank(r.get("REFOBJECTID")) and ident(r, "REFOBJECTID") in lines)],
             "Exista straturi FIFO legate de expedierile de anulat; structura necesita clarificare.")
-    plan = dict(restoration=[], balances=[], fifo_moves=[], assets=[], reopen=[], folosinta_delete=[],
+    plan = dict(restoration=[], balances=[], fifo_moves=[], assets=[], reopen=[], folosinta_close=[],
                 assettrans_delete=[], value=unicode(total(data["transfers"], "LINECOST")), split_map=split_map,
                 received=received, returned=bool(data["returns"]))
     plan_stock_and_effects(data, ctx, plan, moves, lines, source, site, org, received)
@@ -1100,8 +1104,12 @@ def apply(db, ctx, data, plan, user, operation_id):
     for row in plan.get("reopen", []):
         db.write("UPDATE CXFOLOSINTA SET CXLADATA=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL "
                  "WHERE CXFOLOSINTAID=? AND ROWSTAMP=?", (ident(row, "CXFOLOSINTAID"), number(row["ROWSTAMP"])), 1)
+    for row in plan.get("folosinta_close", []):
+        # Inchidere dest: randul ramane, nu se sterge niciodata din CXFOLOSINTA.
+        db.write("UPDATE CXFOLOSINTA SET CXLADATA=CURRENT TIMESTAMP, CXREFMBO=NULL, CXREFID=NULL, "
+                 "CXREFMBOTO=NULL, CXREFIDTO=NULL WHERE CXFOLOSINTAID=? AND ROWSTAMP=? AND CXLADATA IS NULL",
+                 (ident(row, "CXFOLOSINTAID"), number(row["ROWSTAMP"])), 1)
     for table, key, rows in (
-        ("CXFOLOSINTA", "CXFOLOSINTAID", plan.get("folosinta_delete", [])),
         ("ASSETTRANS", "ASSETTRANSID", plan.get("assettrans_delete", [])),
         ("LONGDESCRIPTION", "LONGDESCRIPTIONID", [r for r in data["child_ld"] if not kept_child(r, plan)]),
         ("SHIPMENTLINE", "SHIPMENTLINEID", data["shiplines"]),
