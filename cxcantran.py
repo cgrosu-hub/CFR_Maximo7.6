@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.13 - rotativ deja in sursa: nu mai mutam ASSET
+# VERSION:              3.0.14 - FIFO holding/deja in sursa la anulare receptie
 # LOGLEVEL:             ERROR
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 #
@@ -30,7 +30,7 @@ from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
 
-VERSION = "3.0.13"
+VERSION = "3.0.14"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -799,20 +799,50 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
         layer_refs = [ident(rec, "MATRECTRANSID")]
         if hold:
             layer_refs.append(ident(hold, "MATRECTRANSID"))
+        ref_set = set(layer_refs)
         layers = [r for r in data["fifo"] if text(r.get("REFOBJECT")) == "MATRECTRANS" and not blank(r.get("REFOBJECTID")) and
-                  ident(r, "REFOBJECTID") in layer_refs]
-        require(layers and equal(total(layers, "QUANTITY"), rec["QUANTITY"]),
-                "FIFO destinatie lipsa sau incomplet pentru SHIPRECEIPT %s. Nu stergem un strat comun." % rec["MATRECTRANSID"])
+                  ident(r, "REFOBJECTID") in ref_set]
         rot = text(move.get("ROTASSETNUM")) or text(rec.get("ROTASSETNUM")) or (text(hold.get("ROTASSETNUM")) if hold else None)
+        # Unde e stratul: destinatie finala, HOLDING (H01), sau deja in sursa.
+        # Nu atingem FIFO/sold care nu mai indica MTR-urile acestui bon.
+        from_loc, from_site = to_loc, to_site
+        do_balance = True
+        if layers and equal(total(layers, "QUANTITY"), rec["QUANTITY"]):
+            places = set((text(r["SITEID"]), text(r["LOCATION"])) for r in layers)
+            require(len(places) == 1,
+                    "FIFO fragmentat pe locatii pentru SHIPRECEIPT %s." % rec["MATRECTRANSID"])
+            from_site, from_loc = list(places)[0]
+            if from_site == site and from_loc == source:
+                do_balance = False
+            elif hold and from_loc == text(rec["TOSTORELOC"]) and from_site == text(rec["SITEID"]):
+                do_balance = True
+            else:
+                require(from_loc == to_loc and from_site == to_site,
+                        "FIFO %s nu este in destinatia receptiei." % layers[0]["INVLIFOFIFOCOSTID"])
+        elif not layers:
+            # Stratul nu mai indica SHIPRECEIPT/TRANSFER holding — deja reancorat.
+            if rot:
+                at_source = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and
+                             text(a["SITEID"]) == site and text(a["LOCATION"]) == source]
+                require(at_source,
+                        "FIFO lipsa pentru SHIPRECEIPT %s iar activul %s nu e in sursa."
+                        % (rec["MATRECTRANSID"], rot))
+                do_balance = False
+            else:
+                require(False,
+                        "FIFO destinatie lipsa sau incomplet pentru SHIPRECEIPT %s. Nu stergem un strat comun."
+                        % rec["MATRECTRANSID"])
+        else:
+            require(False,
+                    "FIFO destinatie lipsa sau incomplet pentru SHIPRECEIPT %s. Nu stergem un strat comun."
+                    % rec["MATRECTRANSID"])
         origin_id = None
-        if rot:
+        if rot and layers:
             require(equal(rec["QUANTITY"], "1") and len(layers) == 1, "Rotativul %s nu are un singur FIFO qty=1." % rot)
             origin_id = rotating_origin(data, rot, text(move["ITEMNUM"]), source, site, move["UNITCOST"])
         for layer in layers:
-            require(text(layer["LOCATION"]) == to_loc and text(layer["SITEID"]) == to_site,
-                    "FIFO %s nu este in destinatia receptiei." % layer["INVLIFOFIFOCOSTID"])
             plan["fifo_moves"].append(dict(ID=ident(layer, "INVLIFOFIFOCOSTID"), ROWSTAMP=layer["ROWSTAMP"],
-                                            LOCATION=source, SITEID=site, FROM_LOCATION=to_loc, FROM_SITE=to_site,
+                                            LOCATION=source, SITEID=site, FROM_LOCATION=from_loc, FROM_SITE=from_site,
                                             REFOBJECTID=origin_id))
         if rot:
             # Daca ASSET e deja in gestiunea sursa, nu il mai mutam (nu atinge
@@ -825,8 +855,9 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
                         "Activul %s nu este in destinatia %s." % (rot, to_loc))
                 plan["assets"].append(dict(ASSETNUM=rot, FROM_SITE=to_site, FROM_LOCATION=to_loc,
                                             SITEID=site, LOCATION=source))
-        dest = balance_row(data, text(move["ITEMNUM"]), to_site, to_loc, text(data["header"]["ORGID"]))
-        add_balance(plan, dest, text(move["ITEMNUM"]), to_loc, to_site, number(move["QUANTITY"]).negate())
+        if do_balance:
+            dest = balance_row(data, text(move["ITEMNUM"]), from_site, from_loc, text(data["header"]["ORGID"]))
+            add_balance(plan, dest, text(move["ITEMNUM"]), from_loc, from_site, number(move["QUANTITY"]).negate())
     if not apply_stock:
         return
     for change in plan["balances"]:
