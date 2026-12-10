@@ -52,18 +52,27 @@ def _log(msg):
 
 
 def _app_ok(target):
+    candidates = []
     try:
-        app = target.getThisMboSet().getParentApp()
-        if app and str(app).upper() == APP_NAME:
-            return True
+        candidates.append(target.getThisMboSet().getParentApp())
+    except Exception:
+        pass
+    try:
+        owner = target.getOwner()
+        if owner is not None:
+            candidates.append(owner.getThisMboSet().getParentApp())
     except Exception:
         pass
     try:
         wcs = service.webclientsession()
-        if wcs and str(wcs.getCurrentAppId()).upper() == APP_NAME:
-            return True
+        if wcs:
+            candidates.append(wcs.getCurrentAppId())
     except Exception:
         pass
+    for app in candidates:
+        if app and str(app).upper() == APP_NAME:
+            return True
+    _log("skip app candidates=%s" % [str(a) for a in candidates if a])
     return False
 
 
@@ -114,14 +123,19 @@ def _fifo_layers(line):
     if line.isNull("ITEMNUM") or line.isNull("SITEID") or line.isNull("FROMSTORELOC"):
         return []
 
+    # Maximo pastreaza CONDITIONCODE fie null, fie ''; ambele = "fara conditie".
+    cond = ""
+    if not line.isNull("CONDITIONCODE"):
+        cond = line.getString("CONDITIONCODE").strip()
+
     where = (
         "itemnum = :itemnum and siteid = :siteid and location = :fromstoreloc "
         "and quantity > 0"
     )
-    if not line.isNull("CONDITIONCODE"):
+    if cond:
         where = where + " and conditioncode = :conditioncode"
     else:
-        where = where + " and conditioncode is null"
+        where = where + " and (conditioncode is null or conditioncode = '')"
 
     ms = None
     layers = []
@@ -143,6 +157,10 @@ def _fifo_layers(line):
                 ms.cleanup()
             except Exception:
                 pass
+    _log(
+        "straturi=%s item=%s loc=%s site=%s"
+        % (len(layers), line.getString("ITEMNUM"), line.getString("FROMSTORELOC"), line.getString("SITEID"))
+    )
     return layers
 
 
@@ -151,16 +169,34 @@ def _set_unitcost(line, layers):
         _log("fara straturi FIFO pentru linia %s" % line.getString("INVUSELINENUM"))
         return False
     if not _should_set_unitcost(line):
+        _log(
+            "skip UNITCOST (linie existenta, deja completat) linia=%s val=%s"
+            % (line.getString("INVUSELINENUM"), line.getString("UNITCOST"))
+        )
         return False
     first_cost = layers[0]["cost"]
+    # UNITCOST = cost real; DISPLAYUNITCOST = coloana "pu Fifo" din CXINVUSAGE2.
     line.setValue("UNITCOST", first_cost, FLAGS)
+    try:
+        line.setValue("DISPLAYUNITCOST", first_cost, FLAGS)
+    except Exception:
+        pass
     # CXINITINVUSELINE aduna CXTOTALCOST din LINECOST; tin LINECOST aliniat.
     if not line.isNull("QUANTITY"):
         qty = line.getDouble("QUANTITY")
         line.setValue("LINECOST", first_cost * qty, FLAGS)
+        try:
+            line.setValue("DISPLAYLINECOST", first_cost * qty, FLAGS)
+        except Exception:
+            pass
     _log(
-        "UNITCOST=%s pe linia %s item=%s"
-        % (_fmt_num(first_cost), line.getString("INVUSELINENUM"), line.getString("ITEMNUM"))
+        "UNITCOST/DISPLAYUNITCOST=%s pe linia %s item=%s (primul strat qty=%s)"
+        % (
+            _fmt_num(first_cost),
+            line.getString("INVUSELINENUM"),
+            line.getString("ITEMNUM"),
+            _fmt_num(layers[0]["qty"]),
+        )
     )
     return True
 
