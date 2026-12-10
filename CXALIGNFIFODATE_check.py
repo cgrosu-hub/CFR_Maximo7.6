@@ -5,7 +5,6 @@ INBOUND_CXREF = (
     "RECEIPT",
     "SHIPRECEIPT",
     "TRANSFER",
-    "SHIPTRANSFER",
     "RETURN",
     "SHIPRETURN",
 )
@@ -16,7 +15,8 @@ def inbound_sql_list():
 
 
 assert "RECEIPT" in INBOUND_CXREF
+assert "RETURN" in INBOUND_CXREF
 assert "ISSUE" not in INBOUND_CXREF
+assert "SHIPTRANSFER" not in INBOUND_CXREF
 assert inbound_sql_list().startswith("'INITIAL'")
-assert "SHIPTRANSFER" in inbound_sql_list()
 print("CXALIGNFIFODATE_check OK")

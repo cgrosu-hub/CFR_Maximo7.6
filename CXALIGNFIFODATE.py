@@ -14,8 +14,10 @@
 # CXSTOCURI: skip, fara eroare, fara blocare.
 #
 # Intrari (CXREF):
-#   INITIAL, RECEIPT, SHIPRECEIPT, TRANSFER,
-#   SHIPTRANSFER, RETURN, SHIPRETURN
+#   INITIAL,
+#   MATRECTRANS: RECEIPT, SHIPRECEIPT, TRANSFER, RETURN, SHIPRETURN
+#   MATUSETRANS: RETURN
+#   (SHIPTRANSFER / ISSUE = iesiri — excluse)
 #
 # Launch point: Cron Task (Action / Script) pe
 # scriptul CXALIGNFIFODATE — fara obiect MBO.
@@ -35,7 +37,6 @@ INBOUND_CXREF = (
     "RECEIPT",
     "SHIPRECEIPT",
     "TRANSFER",
-    "SHIPTRANSFER",
     "RETURN",
     "SHIPRETURN",
 )
