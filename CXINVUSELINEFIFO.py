@@ -16,6 +16,13 @@
 # Launch points (Object):
 #  - CXFIFOINVUSE     : INVUSE     / Save / Before Save
 #  - CXFIFOINVUSELINE : INVUSELINE / Save / Before Save
+#    (numele CXFIFO* e inainte de CXINITINVUSELINE alfabetic —
+#     CXINVUSELINETEST recalculeaza CXTOTALCOST din LINECOST la Add)
+#
+# Compatibil cu:
+#  - CXINVUSELINETEST / CXINITINVUSELINE (nu atinge UNITCOST)
+#  - CXINVUSELINEACTUALDATE (doar ACTUALDATE)
+#  - CXINVUSECODGEST (doar CXCODCUSTODIE pe ITEMNUM)
 #
 # Mesaj Maximo (WARNING, Display Method = MSGBOX sau similar):
 #  Group: CXFIFO
@@ -147,6 +154,10 @@ def _set_unitcost(line, layers):
         return False
     first_cost = layers[0]["cost"]
     line.setValue("UNITCOST", first_cost, FLAGS)
+    # CXINITINVUSELINE aduna CXTOTALCOST din LINECOST; tin LINECOST aliniat.
+    if not line.isNull("QUANTITY"):
+        qty = line.getDouble("QUANTITY")
+        line.setValue("LINECOST", first_cost * qty, FLAGS)
     _log(
         "UNITCOST=%s pe linia %s item=%s"
         % (_fmt_num(first_cost), line.getString("INVUSELINENUM"), line.getString("ITEMNUM"))
