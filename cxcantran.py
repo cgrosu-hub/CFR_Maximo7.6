@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.20 - destination_site in main (fix NameError)
+# VERSION:              3.0.21 - nu blocheaza pe LOADEDCOST<>LINECOST
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 # REGULA FIFO:
 # INVBALANCES.CURBAL: nu se actualizeaza aici; aliniaza manual cu Check FIFO
@@ -19,7 +19,7 @@ from java.math import BigDecimal, RoundingMode
 from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
-VERSION = "3.0.20"
+VERSION = "3.0.21"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -551,8 +551,9 @@ def validate(data, ctx):
                 "MTR %s are bin/lot/condition neacoperit." % mid)
         require(blank(move.get("CONSIGNMENT")) or equal(move["CONSIGNMENT"], "0"), "Consignatie.")
         require(blank(move.get("CXSENTEBS")) or equal(move["CXSENTEBS"], "0"), "MTR %s EBS." % mid)
+        # ponytail: LOADEDCOST poate diferi de LINECOST (costuri incarcate Maximo); nu blocheaza anularea
         require(equal(move["CONVERSION"], "1") and not blank(move["RECEIVEDUNIT"]) and
-                equal(move["ACTUALCOST"], move["UNITCOST"]) and equal(move["LOADEDCOST"], move["LINECOST"]),
+                equal(move["ACTUALCOST"], move["UNITCOST"]),
                 "Conv/pret MTR %s." % mid)
         expected = number(move["QUANTITY"]).multiply(number(move["UNITCOST"])).setScale(scale, RoundingMode.HALF_UP)
         require(equal(expected, move["LINECOST"]), "LINECOST neconform MTR %s." % mid)
