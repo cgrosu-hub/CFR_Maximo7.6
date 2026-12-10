@@ -1,6 +1,6 @@
 # SCRIPT: CXFIFOFIXISSUE
 # AUTOR: Cristian Grosu
-# VERSIUNE: 3.57-POSITIVE-ENTRY-TO-EXIT
+# VERSIUNE: 3.58-POSITIVE-CURBAL
 # Partea 1. def execute este in CXFIFOFIXEXEC (limita Jython method/caractere).
 # Multi-pret pe RECEIPT negativ sau SHIPTRANSFER/TRANSFER: split doar in CXSTOCURI.
 # SHIPRETURN (+qty) in replay = intrare/restabilire, ca SHIPCANCEL.
@@ -8,6 +8,7 @@
 # RETURN inaintea ISSUE in replay: put_back, nu opreste corectia curenta.
 # ISSUE rotating=1: corectie sold/pret in CXSTOCURI (NOLOT, fara condition).
 # SHIPCANCEL (+qty): corectie pret la FIFO al SHIPTRANSFER legat (si rotating=1).
+# Intrare +qty fara iesire FIFO diferit: doar CXCURBAL (vezi EXEC).
 # CXFIFOFIXEXEC: handlere separate (evita BMXAA7836E too large method).
 # Necesita CXFIFOFIXEXEC + CXADDTOCXSTOCURI.
 
@@ -84,7 +85,7 @@ class ExactNumber(object):
     def fixed(self, scale):
         return str(self.value.setScale(scale, RoundingMode.HALF_EVEN).toPlainString())
 
-VERSION="3.54-LINESET-SCOPE"
+VERSION="3.58-POSITIVE-CURBAL"
 APP="INVENTOR"
 OPTION="CXFIFOFIXISSUE"
 TABLE_ID="1792055730066"
@@ -948,6 +949,17 @@ def check_matrectrans_exit_cost():
     ], clicked)
     if len(found)!=1 or found[0]["ref"]!=3:
         raise ValueError("self-check: intrarea pozitiva trebuie sa indice iesirea cu FIFO diferit")
+    # Intrare izolata / fara iesire pe acelasi pret cu FIFO diferit -> 0 (fallback CXCURBAL).
+    alone=row(1,"2026-02-01 00:00:00.000000000",1,"TRANSFER","1","90","5")
+    if match_exit_for_positive([alone], alone):
+        raise ValueError("self-check: intrare izolata nu trebuie sa aiba iesire FIFO diferit")
+    # ledger: sold gresit pe TRANSFER se recalculeaza din cantitati (fara INITIAL).
+    got=ledger([
+        row(1,"2026-01-01 00:00:00.000000000",1,"TRANSFER","1","90","5"),
+        row(2,"2026-01-02 00:00:00.000000000",2,"TRANSFER","1","90","6"),
+    ],{})
+    if different(got[1],ExactNumber("1")) or different(got[2],ExactNumber("2")):
+        raise ValueError("self-check: ledger CXCURBAL din cantitati pe TRANSFER")
 
 
 EXEC_SCRIPT="CXFIFOFIXEXEC"

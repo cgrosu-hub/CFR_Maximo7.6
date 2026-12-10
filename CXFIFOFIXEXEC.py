@@ -1,11 +1,12 @@
 # SCRIPT: CXFIFOFIXEXEC
 # AUTOR: Cristian Grosu
-# VERSIUNE: 3.57-POSITIVE-ENTRY-TO-EXIT
+# VERSIUNE: 3.58-POSITIVE-CURBAL
 # Partea 2 a CXFIFOFIXISSUE. Fara launch point. Nu se ruleaza singur.
 # Multi-pret pe RECEIPT negativ sau SHIPTRANSFER/TRANSFER: split doar in CXSTOCURI.
 # ISSUE rotating=1: corectie UNITCOST/CXCURBAL in CXSTOCURI (NOLOT, fara condition).
 # SHIPCANCEL (+qty): intrare; pretul FIFO din SHIPTRANSFER legat (si pe rotating=1).
 # SHIPRETURN (qty<0): anulare pe pret (ca VOIDRECEIPT); pret + CXCURBAL.
+# Intrare +qty fara iesire FIFO diferit: doar rescrie CXCURBAL pe CXSTOCURI.
 # RETURN inaintea ISSUE: tolerat in replay (ISSUE); nu blocheaza butonul 2.
 # execute() dispatcher; handlere separate (limita JVM ~64KB bytecode / metoda).
 # Jython: sub 100000 caractere, altfel BMXAA7836E Mark invalid.
@@ -1358,15 +1359,64 @@ def fix_issue(context, query, state):
     return fix_issue_invuse(context, query, state, first, itemset, lineset, lines)
 
 def redirect_positive_entry(context, query):
+    # Una iesire: redirect. Zero: CXCURBAL-only. Mai multe: ambiguu.
     cxset,raw=query("CXSTOCURI", scope_where(context,"CXSTOCURI"))
     journal=sorted([journal_row(m) for m in raw], key=order)
     me=[r for r in journal if r["id"]==context.getLong("CXSTOCURIID")]
     if len(me)!=1:
         fail("Randul apasat nu e in jurnalul articolului")
     bad=match_exit_for_positive(journal, me[0], lambda prior: issue_of_returns(prior, query))
-    if len(bad)!=1:
-        fail("Linia %s este intrare. Iesiri ulterioare cu acelasi pret si FIFO diferit: %s." % (me[0]["kind"], len(bad)))
-    return bad[0]["mbo"]
+    if len(bad)==1:
+        return bad[0]["mbo"]
+    if len(bad)==0:
+        return None
+    fail("Linia %s este intrare. Iesiri ulterioare cu acelasi pret si FIFO diferit: %s." % (me[0]["kind"], len(bad)))
+
+def fix_cxcurbal_only(context, query, state):
+    # Intrare +qty fara iesire de redirect: doar CXCURBAL pe jurnal (fara pret/sursa).
+    cxset,raw=query("CXSTOCURI", scope_where(context,"CXSTOCURI"))
+    journal=sorted([journal_row(m) for m in raw], key=order)
+    bind_screen_journal(context, journal)
+    me=[r for r in journal if r["id"]==context.getLong("CXSTOCURIID")]
+    if len(me)!=1:
+        fail("Randul apasat nu e in jurnalul articolului")
+    clicked=me[0]
+    if clicked.get("kind") not in ("RECEIPT","SHIPRECEIPT","TRANSFER"):
+        fail("Selecteaza RECEIPT/SHIPRECEIPT/TRANSFER ca intrare")
+    if clicked.get("qty") is None or clicked["qty"]<=ZERO:
+        fail("Selecteaza o intrare cu cantitate pozitiva")
+    after=ledger(journal,{})
+    plans=[]
+    def plan_number(m,field,value):
+        old=number(m,field,True)
+        if old is None or old!=value:
+            plans.append((m,field,"NUMBER",value,text(old)))
+    for r in journal:
+        plan_number(r["mbo"],"CXCURBAL",after[r["id"]])
+    if not plans:
+        return "Intrarea %s %s: CXCURBAL deja corect; nimic modificat." % (clicked["kind"], clicked.get("ref"))
+    planned_tables=set(m.getName().upper() for m,f,k,v,old in plans)
+    select_write_sets(planned_tables,{"CXSTOCURI":cxset})
+    write_sets=owns(plans)
+    state["tx"]=MXServer.getMXServer().createMXTransaction()
+    for name,ms in write_sets:
+        ms.setFlag(MboConstants.NOSAVE,False)
+        ms.setMXTransaction(state["tx"])
+        state["tx"].add(ms)
+    for m,f,k,value,old in plans:
+        writable(m)
+        put_number(m,f,value)
+    state["tx"].save()
+    for m,f,k,value,old in plans:
+        if different(number(m,f),value):
+            fail("Logica de salvare a suprascris planul pe %s.%s; rollback" % (m.getName(),f))
+    state["commit_started"]=True
+    state["tx"].commit()
+    state["committed"]=True
+    message="SALVAT CXCURBAL pe %s randuri (intrare %s %s, fara iesire FIFO diferit)." % (
+        len(plans), clicked["kind"], clicked.get("ref"))
+    message+="\nRuleaza Check FIFO."
+    return message
 
 def execute(context):
     check_matrectrans_exit_cost()
@@ -1422,19 +1472,24 @@ def execute(context):
         if "def shouldCreateMatUseJournal" not in content or "and shouldCreateMatUseJournal()" not in content:
             fail("Instaleaza protectia CXADDTOCXSTOCURI")
         if defer_positive:
-            context=redirect_positive_entry(context, query)
-            kind=context.getString("CXREF")
-            refmbo=context.getString("CXREFMBO")
-        if refmbo=="MATRECTRANS" and kind=="SHIPCANCEL":
-            message=fix_shipcancel(context, query, state)
-        elif refmbo=="MATRECTRANS" and kind=="SHIPRETURN":
-            message=fix_shipreturn_void(context, query, state)
-        elif refmbo=="MATRECTRANS":
-            message=fix_matrectrans_exit(context, query, state)
-        elif kind=="RETURN":
-            message=fix_return(context, query, state)
-        else:
-            message=fix_issue(context, query, state)
+            redirected=redirect_positive_entry(context, query)
+            if redirected is None:
+                message=fix_cxcurbal_only(context, query, state)
+            else:
+                context=redirected
+                kind=context.getString("CXREF")
+                refmbo=context.getString("CXREFMBO")
+        if message is None:
+            if refmbo=="MATRECTRANS" and kind=="SHIPCANCEL":
+                message=fix_shipcancel(context, query, state)
+            elif refmbo=="MATRECTRANS" and kind=="SHIPRETURN":
+                message=fix_shipreturn_void(context, query, state)
+            elif refmbo=="MATRECTRANS":
+                message=fix_matrectrans_exit(context, query, state)
+            elif kind=="RETURN":
+                message=fix_return(context, query, state)
+            else:
+                message=fix_issue(context, query, state)
     except Exception as exc:
         if state["tx"] is not None and not state["committed"]:
             try:
