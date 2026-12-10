@@ -119,23 +119,16 @@ def _should_set_unitcost(line):
 
 
 def _fifo_layers(line):
-    """Straturi INVLIFOFIFOCOST cu sold > 0, ordine FIFO (COSTDATE, ID)."""
+    """Straturi INVLIFOFIFOCOST cu sold > 0, ordine FIFO (COSTDATE, ID).
+    Cheie: ITEMNUM + LOCATION (+ SITEID). Fara CONDITIONCODE.
+    """
     if line.isNull("ITEMNUM") or line.isNull("SITEID") or line.isNull("FROMSTORELOC"):
         return []
-
-    # Maximo pastreaza CONDITIONCODE fie null, fie ''; ambele = "fara conditie".
-    cond = ""
-    if not line.isNull("CONDITIONCODE"):
-        cond = line.getString("CONDITIONCODE").strip()
 
     where = (
         "itemnum = :itemnum and siteid = :siteid and location = :fromstoreloc "
         "and quantity > 0"
     )
-    if cond:
-        where = where + " and conditioncode = :conditioncode"
-    else:
-        where = where + " and (conditioncode is null or conditioncode = '')"
 
     ms = None
     layers = []
