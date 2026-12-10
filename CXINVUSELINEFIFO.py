@@ -24,10 +24,10 @@
 #  - CXINVUSELINEACTUALDATE (doar ACTUALDATE)
 #  - CXINVUSECODGEST (doar CXCODCUSTODIE pe ITEMNUM)
 #
-# Mesaj Maximo (WARNING, Display Method = MSGBOX sau similar):
-#  Group: CXFIFO
-#  Key:   LAYERSWARN
-#  Value: {0}
+# Mesaj Maximo (obligatoriu pentru pop-up):
+#  Group: CXFIFO | Key: LAYERSWARN | Value: {0}
+#  Display Method: MSGBOX
+#  Message ID prefix: BMX... tip WARNING (nu ERROR)
 #
 ################################################
 
@@ -233,15 +233,31 @@ def _remember_warn(invuse, block):
     _WARN.setdefault(key, []).append(block)
 
 
+def _emit_warn(mbo, text):
+    """Avertizare neblocanta. Mesaj CXFIFO/LAYERSWARN trebuie sa existe (WARNING)."""
+    _log("emit WARN FIFO len=%s" % len(text))
+    try:
+        mbo.getThisMboSet().addWarning(
+            MXApplicationException("CXFIFO", "LAYERSWARN", [text])
+        )
+    except Exception as ex:
+        _log("addWarning failed: %s" % ex)
+    # Fallback dialog UI (daca mesajul e Display Method = MSGBOX)
+    try:
+        wcs = service.webclientsession()
+        if wcs is not None:
+            wcs.showMessageBox("CXFIFO", "LAYERSWARN", [text])
+    except Exception as ex:
+        _log("showMessageBox failed: %s" % ex)
+
+
 def _flush_warn(invuse):
     key = _bucket_key(invuse)
     blocks = _WARN.pop(key, None)
     if not blocks:
         return
     text = "\n\n".join([str(b) for b in blocks])
-    invuse.getThisMboSet().addWarning(
-        MXApplicationException("CXFIFO", "LAYERSWARN", [text])
-    )
+    _emit_warn(invuse, text)
     _log("avertizare FIFO agregata (%s linii)" % len(blocks))
 
 
@@ -258,14 +274,18 @@ def _process_line(line, invuse_for_warn):
     _set_unitcost(line, layers)
 
     qty = _line_qty(line)
-    if _needs_layer_warn(layers, qty):
-        block = _warn_block(line, layers, qty)
-        if invuse_for_warn is not None:
-            _remember_warn(invuse_for_warn, block)
-        else:
-            line.getThisMboSet().addWarning(
-                MXApplicationException("CXFIFO", "LAYERSWARN", [block])
-            )
+    if not _needs_layer_warn(layers, qty):
+        _log(
+            "fara warn: qty=%s primul_strat=%s"
+            % (_fmt_num(qty), _fmt_num(layers[0]["qty"]) if layers else "-")
+        )
+        return
+
+    block = _warn_block(line, layers, qty)
+    if invuse_for_warn is not None:
+        _remember_warn(invuse_for_warn, block)
+    else:
+        _emit_warn(line, block)
 
 
 def _process_invuse(invuse):
@@ -288,19 +308,9 @@ def _process_invuseline(line):
     owner = line.getOwner()
     if owner is not None and owner.getString("STATUS") in SKIP_STATUS:
         return
-    # Aggregarea se face pe INVUSE Before Save; aici doar UNITCOST.
-    # Daca nu exista owner (caz rar), procesam si avertizarea pe linie.
-    if owner is None:
-        _process_line(line, None)
-        return
-
-    usetype = line.getString("USETYPE")
-    if usetype not in ALLOWED_USE:
-        return
-    if line.isNull("ITEMNUM") or line.isNull("FROMSTORELOC"):
-        return
-    layers = _fifo_layers(line)
-    _set_unitcost(line, layers)
+    # UNITCOST + avertizare pe linie (LP INVUSELINE e cel care ruleaza sigur la save).
+    # invuse_for_warn=None => emit imediat, nu asteapta LP pe INVUSE.
+    _process_line(line, None)
 
 
 #####################################
