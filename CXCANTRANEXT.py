@@ -1,6 +1,6 @@
 #-------------------------------------------------------------
 # AUTOSCRIPT: CXCANTRANEXT (library, fara launch point)
-# VERSION: 3.0.19
+# VERSION: 3.0.22 - activ deja pe site sursa (ex. custodie CT) = OK la anulare
 # Invocare din CXCANTRAN: service.invokeScript("CXCANTRANEXT", ctx)
 # ext_action:
 #   fill_plan - data, plan, moves, lines, source, site, org, received, direct
@@ -264,8 +264,8 @@ def pair_holding_moves(data, lines, source):
                     continue
                 if (ident(h, "INVUSELINEID") == ident(rec, "INVUSELINEID") and
                     text(h["FROMSTORELOC"]) == hold_loc and text(h["TOSTORELOC"]) == to_loc and
-                    text(h["ITEMNUM"]) == text(rec["ITEMNUM"]) and equal(h["QUANTITY"], rec["QUANTITY"]) and
-                    equal(h["UNITCOST"], rec["UNITCOST"])):
+                    text(h["ITEMNUM"]) == text(rec["ITEMNUM"]) and equal(h["QUANTITY"], rec["QUANTITY"])):
+                    # ponytail: UNITCOST ship/rcpt/holding pot diferi; la anulare stergem MTR oricum
                     if not blank(h.get("ROTASSETNUM")) or not blank(rec.get("ROTASSETNUM")):
                         if text(h.get("ROTASSETNUM")) != text(rec.get("ROTASSETNUM")):
                             continue
@@ -273,7 +273,7 @@ def pair_holding_moves(data, lines, source):
         require(len(candidates) == 1, "TRANSFER holding neunic pentru SHIPRECEIPT %s (gasite %s)." % (rid, len(candidates)))
         chosen = candidates[0]
         require(text(chosen["FROMSTORELOC"]) == hold_loc and text(chosen["TOSTORELOC"]) == to_loc and
-                equal(chosen["QUANTITY"], rec["QUANTITY"]) and equal(chosen["UNITCOST"], rec["UNITCOST"]),
+                equal(chosen["QUANTITY"], rec["QUANTITY"]),
                 "TRANSFER %s nu inchide receptia %s din HOLDING spre destinatie." % (chosen["MATRECTRANSID"], rid))
         used.add(ident(chosen, "MATRECTRANSID"))
         pairs[rid] = chosen
@@ -297,8 +297,9 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
         to_loc = text(line["TOSTORELOC"])
         hold = holding_pairs.get(ident(rec, "MATRECTRANSID"))
         rec_dest = text(hold["FROMSTORELOC"]) if hold else to_loc
+        # ponytail: nu cerem UNITCOST egal ship/rcpt — MTR se sterg; FIFO revine cu UNITCOST din ship
         require(text(rec["ITEMNUM"]) == text(move["ITEMNUM"]) and equal(rec["QUANTITY"], move["QUANTITY"]) and
-                equal(rec["UNITCOST"], move["UNITCOST"]) and text(rec["FROMSTORELOC"]) == source and
+                text(rec["FROMSTORELOC"]) == source and
                 text(rec["TOSTORELOC"]) == rec_dest,
                 "SHIPRECEIPT %s nu corespunde expedierii %s." % (rec["MATRECTRANSID"], mid))
         if hold:
@@ -310,7 +311,13 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
         else:
             require(text(rec["SITEID"]) == to_site, "SHIPRECEIPT %s nu corespunde expedierii %s." % (rec["MATRECTRANSID"], mid))
         related = [r for r in data["journal"] if ident(r, "CXREFID") == ident(rec, "MATRECTRANSID")]
-        require(len(related) == 1 and text(related[0]["CXREF"]) == "SHIPRECEIPT" and text(related[0]["LOCATION"]) == to_loc and
+        # CXSTOCURI poate fi pe HOLDING (MTR.TOSTORELOC) sau pe destinatia finala (linie/holding.TO)
+        allowed_jloc = set([text(rec["TOSTORELOC"]), to_loc])
+        if hold:
+            allowed_jloc.add(text(hold["FROMSTORELOC"]))
+            allowed_jloc.add(text(hold["TOSTORELOC"]))
+        require(len(related) == 1 and text(related[0]["CXREF"]) == "SHIPRECEIPT" and
+                text(related[0]["LOCATION"]) in allowed_jloc and
                 equal(related[0]["CXQTY"], rec["QUANTITY"]),
                 "Jurnalul SHIPRECEIPT nu corespunde pentru %s." % rec["MATRECTRANSID"])
         if not apply_stock:
@@ -348,17 +355,27 @@ def plan_receipts(data, plan, moves, lines, source, site, apply_stock=True):
                     "FIFO destinatie lipsa sau incomplet pentru SHIPRECEIPT %s. "
                     % rec["MATRECTRANSID"])
         origin_id = None
+        # pretul de pe layer la retur = din CXSTOCURI (jurnal), nu din SHIP.UNITCOST
+        j_cost = related[0]["UNITCOST"]
         if rot and layers:
             require(equal(rec["QUANTITY"], "1") and len(layers) == 1, "Rotativul %s nu are un singur FIFO qty=1." % rot)
-            origin_id = rotating_origin(data, rot, text(move["ITEMNUM"]), source, site, move["UNITCOST"])
+            try:
+                origin_id = rotating_origin(data, rot, text(move["ITEMNUM"]), source, site, j_cost)
+            except Blocked:
+                # receptia originala pe sursa poate fi la alt pret (cel din SHIP)
+                origin_id = rotating_origin(data, rot, text(move["ITEMNUM"]), source, site, move["UNITCOST"])
         for layer in layers:
             plan["fifo_moves"].append(dict(ID=ident(layer, "INVLIFOFIFOCOSTID"), ROWSTAMP=layer["ROWSTAMP"],
                                             LOCATION=source, SITEID=site, FROM_LOCATION=from_loc, FROM_SITE=from_site,
-                                            REFOBJECTID=origin_id))
+                                            REFOBJECTID=origin_id, UNITCOST=j_cost))
         if rot:
             at_source = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and
                          text(a["SITEID"]) == site and text(a["LOCATION"]) == source]
-            if not at_source:
+            # ponytail: custodie pe site sursa (ex. C0160102CT) — ASSET n-a ajuns pe dest; nu mutam
+            at_from_site = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and text(a["SITEID"]) == site]
+            if at_source or at_from_site:
+                pass
+            else:
                 hits = [a for a in data["assets"] if text(a["ASSETNUM"]) == rot and text(a["SITEID"]) == to_site]
                 require(len(hits) == 1 and text(hits[0]["LOCATION"]) == to_loc,
                         "Activul %s nu este in destinatia %s." % (rot, to_loc))

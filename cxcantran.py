@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.21 - nu blocheaza pe LOADEDCOST<>LINECOST
+# VERSION:              3.0.24 - activ pe site sursa (custodie) acceptat la anulare
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 # REGULA FIFO:
 # INVBALANCES.CURBAL: nu se actualizeaza aici; aliniaza manual cu Check FIFO
@@ -19,7 +19,7 @@ from java.math import BigDecimal, RoundingMode
 from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
-VERSION = "3.0.21"
+VERSION = "3.0.24"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -631,7 +631,18 @@ def kept_child(row, plan):
 def apply(db, ctx, data, plan, user, operation_id):
     restored = []
     for move in plan.get("fifo_moves", []):
-        if move.get("REFOBJECTID"):
+        # ponytail: UNITCOST din plan (CXSTOCURI) cand ship/rcpt diferau
+        if move.get("UNITCOST") is not None and move.get("REFOBJECTID"):
+            db.write("UPDATE INVLIFOFIFOCOST SET LOCATION=?, SITEID=?, UNITCOST=?, REFOBJECT='MATRECTRANS', REFOBJECTID=? "
+                     "WHERE INVLIFOFIFOCOSTID=? AND LOCATION=? AND SITEID=? AND ROWSTAMP=?",
+                     (move["LOCATION"], move["SITEID"], number(move["UNITCOST"]), move["REFOBJECTID"], move["ID"],
+                      move["FROM_LOCATION"], move["FROM_SITE"], number(move["ROWSTAMP"])), 1)
+        elif move.get("UNITCOST") is not None:
+            db.write("UPDATE INVLIFOFIFOCOST SET LOCATION=?, SITEID=?, UNITCOST=? WHERE INVLIFOFIFOCOSTID=? "
+                     "AND LOCATION=? AND SITEID=? AND ROWSTAMP=?",
+                     (move["LOCATION"], move["SITEID"], number(move["UNITCOST"]), move["ID"],
+                      move["FROM_LOCATION"], move["FROM_SITE"], number(move["ROWSTAMP"])), 1)
+        elif move.get("REFOBJECTID"):
             db.write("UPDATE INVLIFOFIFOCOST SET LOCATION=?, SITEID=?, REFOBJECT='MATRECTRANS', REFOBJECTID=? "
                      "WHERE INVLIFOFIFOCOSTID=? AND LOCATION=? AND SITEID=? AND ROWSTAMP=?",
                      (move["LOCATION"], move["SITEID"], move["REFOBJECTID"], move["ID"],
