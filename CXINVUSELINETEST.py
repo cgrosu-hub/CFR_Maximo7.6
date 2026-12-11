@@ -3,9 +3,10 @@
 # DESCRIPTION:			Invuseline object Script
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina
 # Created:				08-06-2023
-# Updated:				21-09-2026
+# Updated:				08-12-2026
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
 # #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
+# #1745: copiere Mijloc fix de pe antet pe linie
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
 from psdi.server import MXServer
@@ -1142,6 +1143,12 @@ if launchPoint == 'CXINVUSELINEUSETYPE' :
   mbo.setValue('TOSTORELOC', invuse.getString("CXTOSTORELOC"), mbo.NOACCESSCHECK )
   mbo.setValue('ISSUETO', invuse.getString("CXISSUETO"), mbo.NOACCESSCHECK)
   mbo.setValue('CXISSUEFROM', invuse.getString("CXISSUEFROM"),  mbo.NOACCESSCHECK | mbo.NOVALIDATION)
+
+ # Tichet #1745 - mijloc fix implicit din antet, numai pentru bonurile de consum.
+ # Pastreaza mijlocul fix deja completat pe linie si validarile standard ASSETNUM.
+ if mbo.getString('USETYPE') == 'ISSUE':
+  if mbo.isNull('ASSETNUM') and not invuse.isNull('CX_DEFASSETNUM'):
+   mbo.setValue('ASSETNUM', invuse.getString('CX_DEFASSETNUM'))
 service.log_info('*** End of Script CX_INVUSELINE ***')
 if launchPoint == 'CXRECALCTOTALCOST':
  # Ticket #1693 - dupa COMMIT, recalculeaza costul total din LINECOST-urile finale FIFO
