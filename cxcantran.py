@@ -7,7 +7,7 @@
 #                       Status final CANCELLED. Sterge INVUSELINESPLIT daca exista.
 # AUTHOR:               Cristian Grosu / Irina Prodan
 # Created:              04-11-2026
-# VERSION:              3.0.24 - activ pe site sursa (custodie) acceptat la anulare
+# VERSION:              3.0.25 - folosinta destinatie se sterge la anulare (nu se inchide)
 # LAUNCH POINT:         ACTION / INVUSE / CXCANTRAN
 # REGULA FIFO:
 # INVBALANCES.CURBAL: nu se actualizeaza aici; aliniaza manual cu Check FIFO
@@ -19,7 +19,7 @@ from java.math import BigDecimal, RoundingMode
 from java.sql import Types, Timestamp, Connection
 from java.security import MessageDigest
 from psdi.server import MXServer
-VERSION = "3.0.24"
+VERSION = "3.0.25"
 APP = "CXINVUSAGE2"
 CONFIRM_GROUP = "CXANULARE"
 CONFIRM_KEY = "CONFIRMTRAN"
@@ -678,10 +678,8 @@ def apply(db, ctx, data, plan, user, operation_id):
     for row in plan.get("reopen", []):
         db.write("UPDATE CXFOLOSINTA SET CXLADATA=NULL, CXREFMBOTO=NULL, CXREFIDTO=NULL "
                  "WHERE CXFOLOSINTAID=? AND ROWSTAMP=?", (ident(row, "CXFOLOSINTAID"), number(row["ROWSTAMP"])), 1)
-    for row in plan.get("folosinta_close", []):
-        db.write("UPDATE CXFOLOSINTA SET CXLADATA=CURRENT TIMESTAMP, CXREFMBO=NULL, CXREFID=NULL, "
-                 "CXREFMBOTO=NULL, CXREFIDTO=NULL WHERE CXFOLOSINTAID=? AND ROWSTAMP=? AND CXLADATA IS NULL",
-                 (ident(row, "CXFOLOSINTAID"), number(row["ROWSTAMP"])), 1)
+    # ponytail: destinatia (casare) nu ramane in istoric; reopen curata referintele inainte
+    db.delete_rows("CXFOLOSINTA", "CXFOLOSINTAID", plan.get("folosinta_close", []))
     for table, key, rows in (
         ("ASSETTRANS", "ASSETTRANSID", plan.get("assettrans_delete", [])),
         ("LONGDESCRIPTION", "LONGDESCRIPTIONID", [r for r in data["child_ld"] if not kept_child(r, plan)]),
