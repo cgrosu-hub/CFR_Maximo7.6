@@ -1,14 +1,14 @@
 #-------------------------------------------------------------
-# AUTOSCRIPT:			CXINVUSELINE
+# AUTOSCRIPT:			CXINVUSELINETEST
 # DESCRIPTION:			Invuseline object Script
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina
-# Version:              4.0
+# Version:              5.0
 # Created:				08-06-2023
 # Updated:				14-12-2026
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
 # #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
 # #1745: copiere Mijloc fix de pe antet pe linie
-# #1724: pe consum, comp. 5 si 6 ale GLDEBITACCT vin din CONTROLACC al gestiunii sursa
+# #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT vin din CONTROLACC al gestiunii sursa
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
