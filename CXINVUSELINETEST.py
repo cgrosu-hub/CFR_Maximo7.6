@@ -1,7 +1,7 @@
 #-------------------------------------------------------------
 # AUTOSCRIPT:			CXINVUSELINETEST
 # DESCRIPTION:			Invuseline object Script
-# AUTHOR:				Silviu Capustinschi/ Andreea / Irina
+# AUTHOR:				Silviu Capustinschi/ Andreea / Irina/ CristiG
 # Version:              5.0
 # Created:				08-06-2023
 # Updated:				14-12-2026
