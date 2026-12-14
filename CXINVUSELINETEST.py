@@ -4,11 +4,12 @@
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina
 # Version:              4.0
 # Created:				08-06-2023
-# Updated:				08-12-2026
+# Updated:				14-12-2026
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
 # #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
 # #1745: copiere Mijloc fix de pe antet pe linie
 # #1724: pe consum, comp. 5 si 6 ale GLDEBITACCT vin din CONTROLACC al gestiunii sursa
+# #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
 from psdi.server import MXServer
@@ -160,6 +161,15 @@ def applyIssueDebitActivitate1724(line):
  if nou != vechi:
   service.log_info('*** #1724 GLDEBITACCT ' + vechi + ' -> ' + nou)
   line.setValue('GLDEBITACCT', nou, line.NOACCESSCHECK | line.NOVALIDATION)
+# Ticket #1728 - transfer de deseuri nepericuloase intre subunitati, acelasi site.
+# Expeditorul foloseste cazurile standard 2, 3, 7, 8. Creditul este CXCONTSTOC al codului primar 45 (346).
+# Nu include regula piese defecte -> deseuri.
+def esteTransferDeseuri1728(sursaDeseuri, destDeseuri, sursaDefecte, codTipGestiune):
+ if sursaDefecte and destDeseuri:
+  return False
+ if codTipGestiune != '45':
+  return False
+ return sursaDeseuri or destDeseuri
 #####################################
 # Running Code
 #####################################
@@ -608,6 +618,7 @@ if launchPoint == 'CXINITINVUSELINE':
    if balGestSursa:
     balantaSursa = balGestSursa.getString('CXBALGESTIUNE')
     balSursaDefecte = balGestSursa.getBoolean('CXDEFECTE')
+    gestSursaDeseuri = balGestSursa.getBoolean('CXDESEURI')
     tipLocSursa = balGestSursa.getString('TYPE')
     gestSursaCustodieLaTerti = balGestSursa.getBoolean('CXCUSTODIETERTI')
     gestSursaCustodieDeLaTerti = balGestSursa.getBoolean('CXCUSTODIE')
@@ -666,6 +677,9 @@ if launchPoint == 'CXINITINVUSELINE':
     service.invokeScript("CXINVUSELINE_HELP","setDebitCreditAccount",[contDebit, contCredit,app,mbo])
    elif tipLocSursa == 'STOREROOM' and tipLocDest == 'STOREROOM':
     service.log_info('*** STOREROOM este la fel xxxxxxxxxxxxxxxxxxxxxxxxxxxx ***')
+    # #1728 - acelasi site. Conturile raman cele de mai jos; logul marcheaza transferul de deseuri cod 45.
+    if esteTransferDeseuri1728(gestSursaDeseuri == 1, balDestDeseuri == 1, balSursaDefecte == 1, mbo.getString('COMMODITYGROUP')):
+     service.log_info('*** #1728 transfer deseuri ' + mbo.getString('FROMSTORELOC') + ' -> ' + mbo.getString('TOSTORELOC') + ' cod 45 ***')
     if balantaSursa != balantaDest:
      service.log_info('*** Balante diferite xxxxxxxxxxxxxxxxxxxxxxxxxxxx ***')
      if  functiuneSursa in  ['B001','B101','B200','B300','B401','B500','B600','B700','A800'] and functiuneDestinatie not in ['B001','B101','B200','B300','B401','B500','B600','B700','A800']  :
@@ -786,6 +800,7 @@ if launchPoint == 'CXINITINVUSELINE':
        service.error("CXINVUSAGE", "CXCodTipGestiune", [mbo.getString('ITEMNUM')])
       service.invokeScript("CXINVUSELINE_HELP","setDebitCreditAccount",[contDebit, contCredit,app,mbo])
      elif balSursaDefecte == 1 and balDestDeseuri == 1:
+      #piese defecte -> deseuri. #1728 nu intra aici: acela este transferul de deseuri cod 45, pe cazurile 2/3/7/8.
       #daca transferul se face din gestiunea Piese defecte in gestiunea Deseuri, aplica reguli specifice
       #suprascrie centrul de cost cu '00000' pentru ca nu se aplica decat pe contul de cheltuiala care la consum e cel de debit
       contDebit = mbo.getString('GLCREDITACCT')
