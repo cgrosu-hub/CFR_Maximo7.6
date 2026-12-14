@@ -2,6 +2,7 @@
 # AUTOSCRIPT:			CXINVUSELINE
 # DESCRIPTION:			Invuseline object Script
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina
+# Version:              4.0
 # Created:				08-06-2023
 # Updated:				08-12-2026
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
