@@ -1,5 +1,5 @@
 #-------------------------------------------------------------
-# AUTOSCRIPT:			CXINVUSELINE
+# AUTOSCRIPT:			CXINVUSELINETEST
 # DESCRIPTION:			Invuseline object Script
 # AUTHOR:				SilviuCap/ Andreea / Irina / CristiG
 # Version:              5
