@@ -8,6 +8,7 @@
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
 # #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
 # #1745: copiere Mijloc fix de pe antet pe linie
+# #1724: pe consum, comp. 5 si 6 ale GLDEBITACCT vin din CONTROLACC al gestiunii sursa
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
 from psdi.server import MXServer
@@ -126,6 +127,39 @@ def validateRotAssetPerson1751(line):
  useSet1751.reset()
  if useSet1751.getMbo(0) is None:
   service.error('CXINVUSAGE', 'CXRotAssetPerson')
+# Ticket #1724 - pe ISSUE, dupa ce regulile au format nota,
+# componenta 5 (Activitate) si componenta 6 (analiza specifica) din GLDEBITACCT
+# se inlocuiesc cu aceleasi componente din LOCATIONS.CONTROLACC (fromstoreloc).
+# Componenta ? sau goala ramane 00000 / 0000. Creditul si notele suplimentare nu se ating.
+def glDebitActivitate1724(debit, control, sep='-'):
+ if not debit or not control:
+  return debit
+ parts = debit.split(sep)
+ if len(parts) < 6:
+  return debit
+ cparts = control.split(sep)
+ for idx in (4, 5):
+  if idx >= len(cparts):
+   continue
+  seg = cparts[idx].strip()
+  if seg and '?' not in seg:
+   parts[idx] = seg
+ return sep.join(parts)
+def applyIssueDebitActivitate1724(line):
+ if line.getString('USETYPE') != 'ISSUE':
+  return
+ if line.isNull('GLDEBITACCT') or line.isNull('FROMSTORELOC'):
+  return
+ locSet = line.getMboSet('$CX1724CTRL', 'LOCATIONS', "location=:fromstoreloc and siteid=:siteid and orgid=:orgid")
+ locSet.reset()
+ loc = locSet.getMbo(0)
+ if not loc or loc.isNull('CONTROLACC'):
+  return
+ vechi = line.getString('GLDEBITACCT')
+ nou = glDebitActivitate1724(vechi, loc.getString('CONTROLACC'), delimitator)
+ if nou != vechi:
+  service.log_info('*** #1724 GLDEBITACCT ' + vechi + ' -> ' + nou)
+  line.setValue('GLDEBITACCT', nou, line.NOACCESSCHECK | line.NOVALIDATION)
 #####################################
 # Running Code
 #####################################
@@ -1018,6 +1052,8 @@ if launchPoint == 'CXINITINVUSELINE':
    contCreditSuplimentar = contTransformat[0] + delimitator + contTransformat[1] + delimitator + contTransformat[2] + '-8XXTEMP000-00000-0000-0000-0000-000000'
    mbo.setValue('CXDEBITOBINV', contDebitSuplimentar, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
    mbo.setValue('CXCREDITOBINV', contCreditSuplimentar, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
+ # Ticket #1724 - dupa regulile de consum, copiem activitatea si analiza specifica
+ applyIssueDebitActivitate1724(mbo)
  #actualizeaza Actualdate de pe liniile bonului cu data introdusa de utilizator pentru bonul de consum
  dataBon = mbo.getOwner().getDate('CXDATABON')
  mbo.setValue('ACTUALDATE', dataBon, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
@@ -1039,6 +1075,10 @@ if launchPoint == 'CXUPDATEINVUSELINE':
    contControlGestiune = mbo.getMboSet('$CX_CONTCONTROL', 'LOCATIONS', "location=:fromstoreloc and orgid=:orgid").getMbo(0)
    if contControlGestiune:
     contDebit = contControlGestiune.getString('CONTROLACC')
+    # CONTROLACC poate avea deja comp. 5 si 6; la rebuild folosim doar org, functiune, centru de cost
+    contDebit3 = contDebit.split(delimitator)
+    if len(contDebit3) > 3:
+     contDebit = contDebit3[0] + delimitator + contDebit3[1] + delimitator + contDebit3[2]
    #aducem contul de cheltuiala pt contul de debit format mai sus
    contCheltObInv = mbo.getMboSet('$CX_CONTCHELTOBINV', 'ACCOUNTDEFAULTS', "groupvalue=:commoditygroup and orgid=:orgid").getMbo(0)
    if contCheltObInv:
@@ -1046,6 +1086,7 @@ if launchPoint == 'CXUPDATEINVUSELINE':
     contTransformat = contDeTransformat.split(delimitator, 3)
    contDebitFinal = contDebit + delimitator + contTransformat[3] + '-00000-0000-0000-0000-000000'
    mbo.setValue('GLDEBITACCT', contDebitFinal, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
+   applyIssueDebitActivitate1724(mbo)
  ########## Actualizeaza total linii la nivel de header (INVUSE) ################
  app = mbo.getThisMboSet().getParentApp()
  if app == 'CXINVUSAGE2':
