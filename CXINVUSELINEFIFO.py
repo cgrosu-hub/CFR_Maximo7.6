@@ -1,9 +1,11 @@
 ################################################
 #
-# AUTOSCRIPT:  CXINVUSELINEFIFO
-# OBJECT:     INVUSE / INVUSELINE
-# APP:        CXINVUSAGE2
-# USETYPE:    ISSUE, TRANSFER
+# AUTOSCRIPT:       CXINVUSELINEFIFO
+# OBJECT:           INVUSE / INVUSELINE
+# APP:              CXINVUSAGE2
+# USETYPE:          ISSUE, TRANSFER
+# Author:           Cristian Grosu, tichet #1725, 16dec2026
+# Version:          5
 #
 # La salvare:
 #  1) UNITCOST = pretul primului strat FIFO din INVLIFOFIFOCOST
