@@ -10,6 +10,7 @@
 # #1745: copiere Mijloc fix de pe antet pe linie
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
+# #1606: TRANSFER rotativ LABOR->LABOR, alta balanta: 8XXTEMP=8035 pe sursa; destinatarul pe linie doar in acelasi site
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
 from psdi.server import MXServer
@@ -175,6 +176,54 @@ def esteTransferDeseuri1728(sursaDeseuri, destDeseuri, sursaDefecte, codTipGesti
  if codTipGestiune != '45':
   return False
  return sursaDeseuri or destDeseuri
+# Ticket #1606 - transfer rotativ LABOR -> LABOR intre balante diferite.
+# Predator: 8XXTEMP = 8035. Primitor: 8035 = 8XXTEMP.
+# Nu intra CASARE, grupa 31 (#1623) si aceeasi balanta.
+def prefixLabor1606(control, sep='-'):
+ if not control:
+  return ''
+ parts = control.split(sep)
+ if len(parts) < 2 or not parts[0].strip() or not parts[1].strip():
+  return ''
+ return parts[0].strip() + sep + parts[1].strip() + sep + '00000'
+def contObInv1606(prefix, cont):
+ return prefix + '-' + cont + '-00000-0000-0000-0000-000000'
+def eCaz1606(rotativ, balantaSursa, balantaDest, tostoreloc, commodity):
+ if not rotativ:
+  return False
+ if not balantaSursa or not balantaDest or balantaSursa == balantaDest:
+  return False
+ if tostoreloc and 'CASARE' in tostoreloc:
+  return False
+ if commodity == '31':
+  return False
+ return True
+def linieRotativa1606(line):
+ if not line.isNull('ROTASSETNUM') and line.getString('ROTASSETNUM').strip() != '':
+  return True
+ itemSet = line.getMboSet('$CX1606ITEM', 'ITEM', 'itemnum=:itemnum')
+ itemSet.reset()
+ item = itemSet.getMbo(0)
+ if item and item.getBoolean('ROTATING'):
+  return True
+ return False
+def aplicaNoteLabor1606(line, locSursa, locDest, acelasiSite):
+ prefixS = prefixLabor1606(locSursa.getString('CONTROLACC'), delimitator)
+ if not prefixS:
+  return
+ line.setValue('GLDEBITACCT', contObInv1606(prefixS, '8XXTEMP000'), line.NOACCESSCHECK | line.NOVALIDATION)
+ line.setValue('GLCREDITACCT', contObInv1606(prefixS, '8035000000'), line.NOACCESSCHECK | line.NOVALIDATION)
+ prefixD = ''
+ if locDest:
+  prefixD = prefixLabor1606(locDest.getString('CONTROLACC'), delimitator)
+ if acelasiSite and prefixD:
+  line.setValue('CXDEBITOBINV', contObInv1606(prefixD, '8035000000'), line.NOACCESSCHECK | line.NOVALIDATION)
+  line.setValue('CXCREDITOBINV', contObInv1606(prefixD, '8XXTEMP000'), line.NOACCESSCHECK | line.NOVALIDATION)
+ else:
+  if not line.isNull('CXDEBITOBINV'):
+   line.setValueNull('CXDEBITOBINV')
+  if not line.isNull('CXCREDITOBINV'):
+   line.setValueNull('CXCREDITOBINV')
 #####################################
 # Running Code
 #####################################
@@ -874,6 +923,9 @@ if launchPoint == 'CXINITINVUSELINE':
      contCreditDest = balGestDestinatie.getString('CONTROLACC') + '-8XXTEMP000-00000-0000-0000-0000-000000'
      mbo.setValue('CXDEBITOBINV', contDebitDest, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
      mbo.setValue('CXCREDITOBINV', contCreditDest, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
+    elif eCaz1606(linieRotativa1606(mbo), balantaSursa, balantaDest, mbo.getString('TOSTORELOC'), mbo.getString('COMMODITYGROUP')):
+     # #1606 - acelasi site, alta balanta: ambele note pe linie
+     aplicaNoteLabor1606(mbo, balGestSursa, balGestDestinatie, True)
     else:
      # Comportamentul existent: LABOR -> LABOR non-CASARE nu produce nota contabila
      if not mbo.isNull('GLDEBITACCT'):
@@ -924,6 +976,10 @@ if launchPoint == 'CXINITINVUSELINE':
      mbo.setValueNull('CXDEBITOBINV')
     if not mbo.isNull('CXCREDITOBINV'):
      mbo.setValueNull('CXCREDITOBINV')
+   elif tipLocSursa == 'LABOR' and tipLocDest == 'LABOR' and eCaz1606(linieRotativa1606(mbo), balantaSursa, balantaDest, mbo.getString('TOSTORELOC'), mbo.getString('COMMODITYGROUP')):
+    # #1606 - site-uri diferite: pe documentul sursa doar nota predatorului.
+    # Nota primitorului se face la receptie, nu pe INVUSELINE.
+    aplicaNoteLabor1606(mbo, balGestSursa, balGestDestinatie, False)
    elif tipLocSursa == 'STOREROOM' and tipLocDest == 'STOREROOM':
     # c10 nu mai este folosit.
     if mbo.getString('SITEID') not in ['C00','C10']:
