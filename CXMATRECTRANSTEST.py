@@ -4,6 +4,8 @@
 # UPDATE 18.09.2026 - Ticket #1623
 # Adaugata tratarea transferurilor de cazarmament LABOR -> LABOR (COMMODITYGROUP 31):copiaza nota contabila suplimentara din INVUSELINE (CXDEBITOBINV/CXCREDITOBINV)in MATRECTRANS (CXDEBITEXTRA/CXCREDITEXTRA), pastrand logica existenta pentru CXISSUEFROM.
 # Ticket #1623 row 5: SHIPRECEIPT source lookup uses FROMSITEID; TRANSFER keeps SITEID.SHIPRECEIPT LABOR->LABOR cod 31 uses destination 8035=8XXTEMP.
+# #1606: la receptie, nota primitorului 8035=8XXTEMP se pune pe TRANSFER-ul care intra in LABOR, nu pe SHIPRECEIPT catre holding.
+# Folosinta LABOR->LABOR: inchide randul de pe locatia sursa a bonului, inclusiv cand receptia trece prin holding.
 from psdi.mbo import Mbo, MboConstants
 from psdi.server import MXServer
 from psdi.security import UserInfo
@@ -72,6 +74,69 @@ def validateTransferPerson1751(transaction):
  sourceUseSet1751.reset()
  if sourceUseSet1751.getMbo(0) is None:
   service.error('CXINVUSAGE', 'CXRotAssetPerson')
+# Ticket #1606 - prefix din CONTROLACC: organizatie, functiune, centru de cost 00000.
+def prefixLabor1606(control, sep='-'):
+ if not control:
+  return ''
+ parts = control.split(sep)
+ if len(parts) < 2 or not parts[0].strip() or not parts[1].strip():
+  return ''
+ return parts[0].strip() + sep + parts[1].strip() + sep + '00000'
+def contPrimitor1606(prefix, cont):
+ return prefix + '-' + cont + '-00000-0000-0000-0000-000000'
+def eNotaPrimitor1606(issuetype, usetype, toMbo, siteMbo, tipSursa, tipDest, rotativ, balSursa, balDest, toLinie, toSite, siteLinie, commodity, tostoreloc):
+ if issuetype != 'TRANSFER' or usetype != 'TRANSFER':
+  return False
+ if tipSursa != 'LABOR' or tipDest != 'LABOR':
+  return False
+ if not rotativ:
+  return False
+ if not balSursa or not balDest or balSursa == balDest:
+  return False
+ if tostoreloc and 'CASARE' in tostoreloc:
+  return False
+ if commodity == '31':
+  return False
+ if not siteLinie or not toSite or siteLinie == toSite:
+  return False
+ if toMbo != toLinie or siteMbo != toSite:
+  return False
+ return True
+def eFolosintaHolding1606(issuetype, usetype, toMbo, siteMbo, fromMbo, fromSiteMbo, tipSursa, tipDest, fromLinie, siteLinie, toLinie, toSite):
+ if issuetype not in ('TRANSFER', 'SHIPRECEIPT') or usetype != 'TRANSFER':
+  return False
+ if tipSursa != 'LABOR' or tipDest != 'LABOR':
+  return False
+ if toMbo != toLinie or siteMbo != toSite:
+  return False
+ if fromMbo == fromLinie and fromSiteMbo == siteLinie:
+  return False
+ return True
+def aplicaNotaPrimitor1606(transaction):
+ if transaction.isNull('INVUSELINEID') or transaction.getString('ISSUETYPE') != 'TRANSFER':
+  return False
+ linie = transaction.getMboSet('$CX1606LINIE', 'INVUSELINE', 'invuselineid=:invuselineid').getMbo(0)
+ if linie is None:
+  return False
+ rotativ = (not transaction.isNull('ROTASSETNUM') and transaction.getString('ROTASSETNUM').strip() != '') or (not linie.isNull('ROTASSETNUM') and linie.getString('ROTASSETNUM').strip() != '')
+ if not rotativ:
+  item = transaction.getMboSet('$CX1606ITEM', 'ITEM', 'itemnum=:itemnum').getMbo(0)
+  rotativ = item is not None and item.getBoolean('ROTATING')
+ sursa = transaction.getMboSet('$CX1606SURSA', 'LOCATIONS', "location='"+linie.getString('FROMSTORELOC')+"' and siteid='"+linie.getString('SITEID')+"' and orgid=:orgid").getMbo(0)
+ dest = transaction.getMboSet('$CX1606DEST', 'LOCATIONS', "location='"+linie.getString('TOSTORELOC')+"' and siteid='"+linie.getString('TOSITEID')+"' and orgid=:orgid").getMbo(0)
+ if sursa is None or dest is None:
+  return False
+ if not eNotaPrimitor1606(transaction.getString('ISSUETYPE'), linie.getString('USETYPE'), transaction.getString('TOSTORELOC'), transaction.getString('SITEID'), sursa.getString('TYPE'), dest.getString('TYPE'), rotativ, sursa.getString('CXBALGESTIUNE'), dest.getString('CXBALGESTIUNE'), linie.getString('TOSTORELOC'), linie.getString('TOSITEID'), linie.getString('SITEID'), linie.getString('COMMODITYGROUP'), linie.getString('TOSTORELOC')):
+  return False
+ prefix = prefixLabor1606(dest.getString('CONTROLACC'), delimitator)
+ if not prefix:
+  return False
+ transaction.setValue('GLDEBITACCT', contPrimitor1606(prefix, '8035000000'), transaction.NOACCESSCHECK | transaction.NOVALIDATION)
+ transaction.setValue('GLCREDITACCT', contPrimitor1606(prefix, '8XXTEMP000'), transaction.NOACCESSCHECK | transaction.NOVALIDATION)
+ if transaction.isNull('CXISSUEFROM') and not linie.isNull('CXISSUEFROM'):
+  transaction.setValue('CXISSUEFROM', linie.getString('CXISSUEFROM'), transaction.NOACCESSCHECK | transaction.NOVALIDATION)
+ service.log_info('*** #1606 nota primitor ' + transaction.getString('FROMSTORELOC') + ' -> ' + transaction.getString('TOSTORELOC') + ' ' + transaction.getString('GLDEBITACCT'))
+ return True
 # Running Code
 dialogId = findDialogId()
 app = getAppName().upper()
@@ -834,9 +899,11 @@ if launchPoint == 'CXRECEPTIE':
      service.invokeScript("CXMATRECTRANS_HELP","setDebitCreditAccount",[contDebitComplet, contCreditComplet,app,mbo])
  ##############    TRANZACTII DE TRANSFER IN FOLOSINTA In ACEEASI REGIONALA
  elif mbo.getString('ISSUETYPE')=='TRANSFER':
+  # #1606 - nota primitorului doar pe linia care intra in LABOR. SHIPRECEIPT catre holding nu ajunge aici.
+  notaPrimitor1606 = aplicaNotaPrimitor1606(mbo)
   tipLocSursa=""
   #receptie transfer in gestiunea destinatie in cadrul aceleiasi regionale
-  if mbo.getString('SITEID') == mbo.getString('FROMSITEID'):
+  if (not notaPrimitor1606) and mbo.getString('SITEID') == mbo.getString('FROMSITEID'):
    #compara cele doua gestiuni destinatie si sursa pt a determina regula de aplicat
    GestSursa = mbo.getMboSet('$CX_GESTSURSA', 'LOCATIONS', "location=:fromstoreloc and orgid=:orgid and siteid=:siteid").getMbo(0)
    if GestSursa:
@@ -967,6 +1034,13 @@ if launchPoint == 'CXRECAFTERSAVE':
    if tipLocDest == 'LABOR':
     #verificam tipul locatiei sursa, daca este Gestiune sau Locatie de folosinta
     tipLocSursa = ''
+    locInchidere = mbo.getString('FROMSTORELOC')
+    siteInchidere = mbo.getString('FROMSITEID') if mbo.getString('ISSUETYPE') == 'SHIPRECEIPT' else mbo.getString('SITEID')
+    persoanaPreda = '' if mbo.isNull('CXISSUEFROM') else mbo.getString('CXISSUEFROM')
+    persoanaPrimeste = '' if mbo.isNull('ISSUETO') else mbo.getString('ISSUETO')
+    linieFol = None
+    if not mbo.isNull('INVUSELINEID'):
+     linieFol = mbo.getMboSet('$CX1606FOLLINIE', 'INVUSELINE', 'invuselineid=:invuselineid').getMbo(0)
     LocSursaSet = mxServer.getMboSet("LOCATIONS", userInfo)
     LocSursaSet.setWhere("location='"+mbo.getString('FROMSTORELOC')+"' AND orgid='"+mbo.getString('ORGID')+"' AND siteid='"+(mbo.getString('FROMSITEID') if mbo.getString('ISSUETYPE') == 'SHIPRECEIPT' else mbo.getString('SITEID'))+"'")
     LocSursaSet.reset()
@@ -974,6 +1048,24 @@ if launchPoint == 'CXRECAFTERSAVE':
     #LocSursa = mbo.getMboSet('$CX_GESTDEST', 'LOCATIONS', "location=:fromstoreloc and orgid=:orgid and siteid=:fromsiteid").getMbo(0)
     if LocSursa:
      tipLocSursa = LocSursa.getString('TYPE')
+    if linieFol:
+     sursaReala = mbo.getMboSet('$CX1606FOLSURSA', 'LOCATIONS', "location='"+linieFol.getString('FROMSTORELOC')+"' and siteid='"+linieFol.getString('SITEID')+"' and orgid=:orgid").getMbo(0)
+     destReala = mbo.getMboSet('$CX1606FOLDEST', 'LOCATIONS', "location='"+linieFol.getString('TOSTORELOC')+"' and siteid='"+linieFol.getString('TOSITEID')+"' and orgid=:orgid").getMbo(0)
+     tipSursaReala = sursaReala.getString('TYPE') if sursaReala else ''
+     tipDestReala = destReala.getString('TYPE') if destReala else ''
+     fromSiteMbo = '' if mbo.isNull('FROMSITEID') else mbo.getString('FROMSITEID')
+     if eFolosintaHolding1606(mbo.getString('ISSUETYPE'), linieFol.getString('USETYPE'), mbo.getString('TOSTORELOC'), mbo.getString('SITEID'), mbo.getString('FROMSTORELOC'), fromSiteMbo, tipSursaReala, tipDestReala, linieFol.getString('FROMSTORELOC'), linieFol.getString('SITEID'), linieFol.getString('TOSTORELOC'), linieFol.getString('TOSITEID')):
+      # Receptia intra in LABOR din holding. Sursa de folosinta este locatia de pe bon, nu H05.
+      tipLocSursa = 'LABOR'
+      locInchidere = linieFol.getString('FROMSTORELOC')
+      siteInchidere = linieFol.getString('SITEID')
+      if not linieFol.isNull('CXISSUEFROM'):
+       persoanaPreda = linieFol.getString('CXISSUEFROM')
+      if not persoanaPrimeste and not linieFol.isNull('ISSUETO'):
+       persoanaPrimeste = linieFol.getString('ISSUETO')
+      service.log_info('*** CXFOLOSINTA holding ' + locInchidere + ' -> ' + mbo.getString('TOSTORELOC'))
+     elif not persoanaPreda and not linieFol.isNull('CXISSUEFROM'):
+      persoanaPreda = linieFol.getString('CXISSUEFROM')
     if tipLocSursa == 'STOREROOM':
      cxFolosintaMboSet=mxServer.getMboSet("CXFOLOSINTA", userInfo)
      # adauga inregistrare nou in CXFOLOSINTA
@@ -1002,7 +1094,7 @@ if launchPoint == 'CXRECAFTERSAVE':
     elif tipLocSursa == 'LABOR':
      cxFolosintaMboSet=mxServer.getMboSet("CXFOLOSINTA", userInfo)
      linieFolosintaMbo=cxFolosintaMboSet.addAtEnd()
-     linieFolosintaMbo.setValue("PERSONID",mbo.getString("ISSUETO"))
+     linieFolosintaMbo.setValue("PERSONID",persoanaPrimeste)
      linieFolosintaMbo.setValue("ROTASSETNUM",mbo.getString("ROTASSETNUM"))
      linieFolosintaMbo.setValue("ITEMNUM", mbo.getString("ITEMNUM"))
      linieFolosintaMbo.setValue("SITEID",mbo.getString("SITEID"))
@@ -1027,7 +1119,7 @@ if launchPoint == 'CXRECAFTERSAVE':
      #dupa ce insereaza linia noua, actualizeaza linia din CXFOLOSINTA de pe care s-a luat obiectul de inventar
      if not mbo.isNull('ROTASSETNUM'):#  and mbo.getString("TOSTORELOC") and not mbo.getString("TOSTORELOC").strip().upper().endswith("CASARE"):
       dinFolosintaSet = mxServer.getMboSet("CXFOLOSINTA", userInfo)
-      dinFolosintaSet.setWhere("location='"+mbo.getString('fromstoreloc')+"'and personid ='"+mbo.getString('cxissuefrom')+"'and itemnum ='"+mbo.getString('ITEMNUM')+"' and (COMMODITYGROUP = '"+mbo.getString('COMMODITYGROUP')+"' OR (COMMODITYGROUP IS NULL )) and unitcost = '"+str(mbo.getDouble('UNITCOST'))+"' and rotassetnum = '"+mbo.getString('ROTASSETNUM')+"' and cxladata is null")
+      dinFolosintaSet.setWhere("location='"+locInchidere+"' and siteid='"+siteInchidere+"' and personid ='"+persoanaPreda+"' and itemnum ='"+mbo.getString('ITEMNUM')+"' and (COMMODITYGROUP = '"+mbo.getString('COMMODITYGROUP')+"' OR (COMMODITYGROUP IS NULL )) and unitcost = '"+str(mbo.getDouble('UNITCOST'))+"' and rotassetnum = '"+mbo.getString('ROTASSETNUM')+"' and cxladata is null")
       dinFolosintaSet.reset()
       dinFolosintaAsset = dinFolosintaSet.getMbo(0)
       dinFolosintaAsset = dinFolosintaSet.getMbo(0)
@@ -1042,7 +1134,7 @@ if launchPoint == 'CXRECAFTERSAVE':
       dinFolosintaSet.close()
      else:
       dinFolosintaSet = mxServer.getMboSet("CXFOLOSINTA", userInfo)
-      dinFolosintaSet.setWhere("location='"+mbo.getString('fromstoreloc')+"'and personid ='"+mbo.getString('cxissuefrom')+"'and itemnum ='"+mbo.getString('ITEMNUM')+"' and (COMMODITYGROUP = '"+mbo.getString('COMMODITYGROUP')+"' OR (COMMODITYGROUP IS NULL )) and unitcost = '"+str(mbo.getDouble('UNITCOST'))+"' and cxladata is null")
+      dinFolosintaSet.setWhere("location='"+locInchidere+"' and siteid='"+siteInchidere+"' and personid ='"+persoanaPreda+"' and itemnum ='"+mbo.getString('ITEMNUM')+"' and (COMMODITYGROUP = '"+mbo.getString('COMMODITYGROUP')+"' OR (COMMODITYGROUP IS NULL )) and unitcost = '"+str(mbo.getDouble('UNITCOST'))+"' and cxladata is null")
       dinFolosintaSet.reset()
       dinFolosintaAsset = dinFolosintaSet.getMbo(0)
       dinFolosinta = dinFolosintaSet.getMbo(0)
