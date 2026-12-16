@@ -119,7 +119,8 @@ def _should_set_unitcost(line):
 
 
 def _fifo_layers(line):
-    """Straturi INVLIFOFIFOCOST cu sold > 0, ordine FIFO (COSTDATE, ID).
+    """Straturi INVLIFOFIFOCOST cu sold > 0.
+    Ordine FIFO: COSTDATE ASC, apoi REFOBJECTID ASC (acelasi costdate => refid minim).
     Cheie: ITEMNUM + LOCATION (+ SITEID). Fara CONDITIONCODE.
     """
     if line.isNull("ITEMNUM") or line.isNull("SITEID") or line.isNull("FROMSTORELOC"):
@@ -134,7 +135,8 @@ def _fifo_layers(line):
     layers = []
     try:
         ms = line.getMboSet("$CXFIFOLAYERS", "INVLIFOFIFOCOST", where)
-        ms.setOrderBy("COSTDATE ASC, INVLIFOFIFOCOSTID ASC")
+        # Acelasi COSTDATE: primul strat = REFOBJECTID cel mai mic (nu INVLIFOFIFOCOSTID).
+        ms.setOrderBy("COSTDATE ASC, REFOBJECTID ASC, INVLIFOFIFOCOSTID ASC")
         ms.reset()
         row = ms.moveFirst()
         while row is not None:
@@ -142,6 +144,7 @@ def _fifo_layers(line):
                 "qty": row.getDouble("QUANTITY"),
                 "cost": row.getDouble("UNITCOST"),
                 "date": None if row.isNull("COSTDATE") else row.getDate("COSTDATE"),
+                "refid": None if row.isNull("REFOBJECTID") else row.getLong("REFOBJECTID"),
             })
             row = ms.moveNext()
     finally:
