@@ -4,11 +4,11 @@
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina/ CristiG
 # Version:              5.0
 # Created:				08-06-2023
-# Updated:				14-12-2026
+# Updated:				16-12-2026
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
 # #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
 # #1745: copiere Mijloc fix de pe antet pe linie
-# #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT vin din CONTROLACC al gestiunii sursa
+# #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
@@ -128,10 +128,11 @@ def validateRotAssetPerson1751(line):
  useSet1751.reset()
  if useSet1751.getMbo(0) is None:
   service.error('CXINVUSAGE', 'CXRotAssetPerson')
-# Ticket #1724 - pe ISSUE, dupa ce regulile au format nota,
+# Ticket #1342 - pe ISSUE, dupa ce regulile au format nota,
 # componenta 5 (Activitate) si componenta 6 (analiza specifica) din GLDEBITACCT
-# se inlocuiesc cu aceleasi componente din LOCATIONS.CONTROLACC (fromstoreloc).
-# Componenta ? sau goala ramane 00000 / 0000. Creditul si notele suplimentare nu se ating.
+# se completeaza din LOCATIONS.CONTROLACC (fromstoreloc) doar daca pe debit sunt inca 00000 / 0000.
+# Valoarea pusa de utilizator se pastreaza. Componenta ? sau goala pe gestiune nu se copiaza.
+# Creditul, segmentele 3-4 si notele suplimentare nu se ating.
 def glDebitActivitate1724(debit, control, sep='-'):
  if not debit or not control:
   return debit
@@ -139,8 +140,12 @@ def glDebitActivitate1724(debit, control, sep='-'):
  if len(parts) < 6:
   return debit
  cparts = control.split(sep)
+ # indice 4 = componenta 5 (5 caractere), indice 5 = componenta 6 (4 caractere)
+ defaultComp = {4: '00000', 5: '0000'}
  for idx in (4, 5):
   if idx >= len(cparts):
+   continue
+  if parts[idx] != defaultComp[idx]:
    continue
   seg = cparts[idx].strip()
   if seg and '?' not in seg:
