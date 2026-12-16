@@ -1,4 +1,4 @@
-# Ticket #1724 - verifica inlocuirea componentelor 5 si 6 din GLDEBITACCT.
+# Ticket #1342 - copierea componentelor 5 si 6 doar daca pe debit sunt 00000 / 0000.
 # Ruleaza: python3 test_gldebit_activitate1724.py
 import pathlib
 
@@ -13,11 +13,17 @@ debit = "C07-E721-79403-6030000000-00000-0000-0000-0000-000000"
 control = "C07-E721-79403-??????????-12102-2000-????-????-??????"
 assert gl(debit, control) == "C07-E721-79403-6030000000-12102-2000-0000-0000-000000"
 
-# suprascrie si o activitate aleasa manual
+# valoare manuala: se pastreaza
 manual = "C07-E721-79403-6030000000-99999-1111-0000-0000-000000"
-assert gl(manual, control) == "C07-E721-79403-6030000000-12102-2000-0000-0000-000000"
+assert gl(manual, control) == manual
 
-# ? sau gol: ramane zeroul de pe debit, componenta cealalta se copiaza
+# doar una e zero: se copiaza doar aceea
+doar5 = "C07-E721-79403-6030000000-00000-1111-0000-0000-000000"
+assert gl(doar5, control) == "C07-E721-79403-6030000000-12102-1111-0000-0000-000000"
+doar6 = "C07-E721-79403-6030000000-99999-0000-0000-0000-000000"
+assert gl(doar6, control) == "C07-E721-79403-6030000000-99999-2000-0000-0000-000000"
+
+# ? sau gol pe gestiune: pe debit ramane 00000 / 0000
 partial = "C07-E721-79403-??????????-?????-2000"
 assert gl(debit, partial) == "C07-E721-79403-6030000000-00000-2000-0000-0000-000000"
 gol = "C07-E721-79403-??????????--2000"
