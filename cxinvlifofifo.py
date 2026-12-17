@@ -77,7 +77,10 @@ else:
             else:
                 use_type = src.getString("ISSUETYPE") if not src.isNull("ISSUETYPE") else (
                     src.getString("USETYPE") if not src.isNull("USETYPE") else "")
-                if use_type != "ISSUE":
+                # RETURN: Maximo pune COSTDATE-ul stratului original. Nu-l inlocui cu ACTUALDATE.
+                if use_type == "RETURN" and not mbo.isNull("COSTDATE"):
+                    service.log_info('*** CXINVLIFOFIFO: RETURN pastreaza COSTDATE Maximo ***')
+                elif use_type != "ISSUE":
                     set_costdate(src.getDate("ACTUALDATE"))
         except Exception:
             service.log_info('*** Err set costdate from matusetrans***')
@@ -92,7 +95,9 @@ else:
             else:
                 use_type = src.getString("USETYPE") if not src.isNull("USETYPE") else (
                     src.getString("ISSUETYPE") if not src.isNull("ISSUETYPE") else "")
-                if use_type != "ISSUE":
+                if use_type == "RETURN" and not mbo.isNull("COSTDATE"):
+                    service.log_info('*** CXINVLIFOFIFO: RETURN pastreaza COSTDATE Maximo ***')
+                elif use_type != "ISSUE":
                     set_costdate(src.getDate("ACTUALDATE"))
         except Exception:
             service.log_info('*** Err set costdate from invuseline***')

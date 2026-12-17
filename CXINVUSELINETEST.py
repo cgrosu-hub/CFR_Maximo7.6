@@ -10,6 +10,7 @@
 # #1745: copiere Mijloc fix de pe antet pe linie
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
+# #1724: ACTUALDATE = CXDATABON doar in CXINVUSELINEACTUALDATE. Dupa commit, SQL aliniaza returul la COSTDATE.
 # #1606: TRANSFER rotativ LABOR->LABOR, alta balanta: 8XXTEMP=8035 pe sursa; destinatarul pe linie doar in acelasi site
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
@@ -167,6 +168,132 @@ def applyIssueDebitActivitate1724(line):
  if nou != vechi:
   service.log_info('*** #1724 GLDEBITACCT ' + vechi + ' -> ' + nou)
   line.setValue('GLDEBITACCT', nou, line.NOACCESSCHECK | line.NOVALIDATION)
+def alignReturnActualDate1724(invuseId):
+ # Dupa COMMIT. SQL, nu MBO: finalizarea a trecut pe CXDATABON (perioada deschisa).
+ # COSTDATE poate fi intr-o perioada inchisa.
+ from java.sql import Timestamp
+ mx = MXServer.getMXServer()
+ ui = mx.getSystemUserInfo()
+ db = mx.getDBManager()
+ key = ui.getConnectionKey()
+ con = None
+ def close_q(rs, stmt):
+  if rs is not None:
+   try:
+    rs.close()
+   except Exception:
+    pass
+  if stmt is not None:
+   try:
+    stmt.close()
+   except Exception:
+    pass
+ def date_list(sql):
+  stmt = con.createStatement()
+  rs = None
+  found = []
+  try:
+   rs = stmt.executeQuery(sql)
+   while rs.next():
+    d = rs.getTimestamp(1)
+    if d is None:
+     continue
+    if not any(d.equals(x) for x in found):
+     found.append(d)
+  finally:
+   close_q(rs, stmt)
+  return found
+ def one_date(found):
+  if len(found) == 1:
+   return found[0]
+  return None
+ def layer_costdate(matuseId, issueId):
+  own = date_list(
+   "SELECT COSTDATE FROM INVLIFOFIFOCOST WHERE REFOBJECT='MATUSETRANS' AND REFOBJECTID=%s AND COSTDATE IS NOT NULL" % matuseId)
+  if len(own) > 1:
+   return None
+  if len(own) == 1:
+   return own[0]
+  if issueId is None:
+   return None
+  return one_date(date_list(
+   "SELECT F.COSTDATE FROM MATUSETRANS I JOIN INVLIFOFIFOCOST F ON F.REFOBJECT='MATRECTRANS' AND F.REFOBJECTID=I.MATRECTRANSID "
+   "WHERE I.MATUSETRANSID=%s AND I.MATRECTRANSID IS NOT NULL AND F.COSTDATE IS NOT NULL" % issueId))
+ try:
+  con = db.getConnection(key)
+  rows = []
+  stmt = con.createStatement()
+  rs = None
+  try:
+   rs = stmt.executeQuery(
+    "SELECT MATUSETRANSID, INVUSELINEID, ISSUEID FROM MATUSETRANS WHERE INVUSEID=%s AND ISSUETYPE='RETURN'" % long(invuseId))
+   while rs.next():
+    mid = rs.getLong(1)
+    lid = rs.getLong(2)
+    issue = rs.getLong(3)
+    rows.append((mid, lid, None if rs.wasNull() else issue))
+  finally:
+   close_q(rs, stmt)
+  if not rows:
+   return
+  by_line = {}
+  ps_use = con.prepareStatement("UPDATE MATUSETRANS SET ACTUALDATE=? WHERE MATUSETRANSID=?")
+  ps_j = con.prepareStatement("UPDATE CXSTOCURI SET CXDOCUMENTDATE=? WHERE CXREFMBO='MATUSETRANS' AND CXREFID=?")
+  ps_line = con.prepareStatement("UPDATE INVUSELINE SET ACTUALDATE=? WHERE INVUSELINEID=?")
+  try:
+   n = 0
+   for mid, lid, issue in rows:
+    costdate = layer_costdate(mid, issue)
+    if costdate is None:
+     service.log_info('*** #1724 fara COSTDATE unic MATUSETRANSID=%s ***' % mid)
+     by_line.setdefault(lid, set()).add(None)
+     continue
+    if not isinstance(costdate, Timestamp):
+     costdate = Timestamp(costdate.getTime())
+    ps_use.setTimestamp(1, costdate)
+    ps_use.setLong(2, mid)
+    ps_use.executeUpdate()
+    ps_j.setTimestamp(1, costdate)
+    ps_j.setLong(2, mid)
+    ps_j.executeUpdate()
+    by_line.setdefault(lid, set()).add(costdate.getTime())
+    n = n + 1
+   for lid, stamps in by_line.items():
+    stamps.discard(None)
+    if len(stamps) != 1:
+     service.log_info('*** #1724 linie %s are mai multe COSTDATE; ACTUALDATE liniei neschimbat ***' % lid)
+     continue
+    ps_line.setTimestamp(1, Timestamp(list(stamps)[0]))
+    ps_line.setLong(2, lid)
+    ps_line.executeUpdate()
+   con.commit()
+   service.log_info('*** #1724 ACTUALDATE retur aliniat SQL, tranzactii=%s ***' % n)
+  finally:
+   try:
+    ps_use.close()
+   except Exception:
+    pass
+   try:
+    ps_j.close()
+   except Exception:
+    pass
+   try:
+    ps_line.close()
+   except Exception:
+    pass
+ except Exception as ex:
+  service.log_info('*** #1724 align ACTUALDATE esuat: ' + str(ex))
+  if con is not None:
+   try:
+    con.rollback()
+   except Exception:
+    pass
+ finally:
+  if con is not None:
+   try:
+    db.freeConnection(key)
+   except Exception:
+    pass
 # Ticket #1728 - transfer de deseuri nepericuloase intre subunitati, acelasi site.
 # Expeditorul foloseste cazurile standard 2, 3, 7, 8. Creditul este CXCONTSTOC al codului primar 45 (346).
 # Nu include regula piese defecte -> deseuri.
@@ -1130,9 +1257,7 @@ if launchPoint == 'CXINITINVUSELINE':
    mbo.setValue('CXCREDITOBINV', contCreditSuplimentar, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
  # Ticket #1724 - dupa regulile de consum, copiem activitatea si analiza specifica
  applyIssueDebitActivitate1724(mbo)
- #actualizeaza Actualdate de pe liniile bonului cu data introdusa de utilizator pentru bonul de consum
- dataBon = mbo.getOwner().getDate('CXDATABON')
- mbo.setValue('ACTUALDATE', dataBon, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
+ # ACTUALDATE = CXDATABON este doar in CXINVUSELINEACTUALDATE (Add si Update).
  ########## Actualizeaza total linii la nivel de header (INVUSE) ############################################################################
  app = mbo.getThisMboSet().getParentApp()
  if app == 'CXINVUSAGE2':
@@ -1293,6 +1418,10 @@ if launchPoint == 'CXRECALCTOTALCOST':
   finally:
    if invuseSet1693:
     invuseSet1693.close()
+  try:
+   alignReturnActualDate1724(mbo.getLong('INVUSEID'))
+  except Exception as ex1724:
+   service.log_info('*** #1724 align ACTUALDATE: ' + str(ex1724))
 # Ticket #1751 - validarea campului Preluat de la
 if launchPoint == 'CX1751ISSUEFROM':
  validateRotAssetPerson1751(mbo)
