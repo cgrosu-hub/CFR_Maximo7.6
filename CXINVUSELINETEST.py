@@ -2,14 +2,15 @@
 # AUTOSCRIPT:			CXINVUSELINETEST
 # DESCRIPTION:			Invuseline object Script
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina/ CristiG
-# Version:              5.0
+# Version:              6
 # Created:				08-06-2023
-# Updated:				16-12-2026
+# Updated:				17-12-2026
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
 # #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
 # #1745: copiere Mijloc fix de pe antet pe linie
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
+# #1724: dupa commit, ACTUALDATE al returului = ACTUALDATE al ISSUE-ului returnat + 1 minut. Nu atinge INVLIFOFIFOCOST.
 # #1606: TRANSFER rotativ LABOR->LABOR, alta balanta: 8XXTEMP=8035 pe sursa; destinatarul pe linie doar in acelasi site
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
@@ -167,6 +168,86 @@ def applyIssueDebitActivitate1724(line):
  if nou != vechi:
   service.log_info('*** #1724 GLDEBITACCT ' + vechi + ' -> ' + nou)
   line.setValue('GLDEBITACCT', nou, line.NOACCESSCHECK | line.NOVALIDATION)
+def alignReturnActualDate1724(invuseId):
+ # Dupa COMMIT, SQL. Nu atinge INVLIFOFIFOCOST.
+ # ACTUALDATE retur = ACTUALDATE al ISSUE-ului legat (ISSUEID) + 1 minut.
+ from java.sql import Timestamp
+ mx = MXServer.getMXServer()
+ ui = mx.getSystemUserInfo()
+ db = mx.getDBManager()
+ key = ui.getConnectionKey()
+ con = None
+ def close_q(rs, stmt):
+  if rs is not None:
+   try:
+    rs.close()
+   except Exception:
+    pass
+  if stmt is not None:
+   try:
+    stmt.close()
+   except Exception:
+    pass
+ try:
+  con = db.getConnection(key)
+  rows = []
+  stmt = con.createStatement()
+  rs = None
+  try:
+   rs = stmt.executeQuery(
+    "SELECT R.MATUSETRANSID, R.INVUSELINEID, I.ACTUALDATE "
+    "FROM MATUSETRANS R JOIN MATUSETRANS I ON I.MATUSETRANSID=R.ISSUEID "
+    "WHERE R.INVUSEID=%s AND R.ISSUETYPE='RETURN' AND R.ISSUEID IS NOT NULL "
+    "AND I.ACTUALDATE IS NOT NULL" % long(invuseId))
+   while rs.next():
+    rows.append((rs.getLong(1), rs.getLong(2), rs.getTimestamp(3)))
+  finally:
+   close_q(rs, stmt)
+  if not rows:
+   return
+  ps_use = con.prepareStatement("UPDATE MATUSETRANS SET ACTUALDATE=? WHERE MATUSETRANSID=?")
+  ps_j = con.prepareStatement(
+   "UPDATE CXSTOCURI SET CXDOCUMENTDATE=? WHERE CXREFMBO='MATUSETRANS' AND CXREFID=?")
+  ps_line = con.prepareStatement("UPDATE INVUSELINE SET ACTUALDATE=? WHERE INVUSELINEID=?")
+  try:
+   by_line = {}
+   for mid, lid, issue_date in rows:
+    plus = Timestamp(issue_date.getTime() + 60000)
+    ps_use.setTimestamp(1, plus)
+    ps_use.setLong(2, mid)
+    ps_use.executeUpdate()
+    ps_j.setTimestamp(1, plus)
+    ps_j.setLong(2, mid)
+    ps_j.executeUpdate()
+    by_line.setdefault(lid, set()).add(plus.getTime())
+   for lid, stamps in by_line.items():
+    if len(stamps) != 1:
+     service.log_info('*** #1724 linie %s are mai multe ISSUE; ACTUALDATE liniei neschimbat ***' % lid)
+     continue
+    ps_line.setTimestamp(1, Timestamp(list(stamps)[0]))
+    ps_line.setLong(2, lid)
+    ps_line.executeUpdate()
+   con.commit()
+   service.log_info('*** #1724 retur ACTUALDATE = ISSUE + 1 min, tranzactii=%s ***' % len(rows))
+  finally:
+   for ps in (ps_use, ps_j, ps_line):
+    try:
+     ps.close()
+    except Exception:
+     pass
+ except Exception as ex:
+  service.log_info('*** #1724 align ACTUALDATE esuat: ' + str(ex))
+  if con is not None:
+   try:
+    con.rollback()
+   except Exception:
+    pass
+ finally:
+  if con is not None:
+   try:
+    db.freeConnection(key)
+   except Exception:
+    pass
 # Ticket #1728 - transfer de deseuri nepericuloase intre subunitati, acelasi site.
 # Expeditorul foloseste cazurile standard 2, 3, 7, 8. Creditul este CXCONTSTOC al codului primar 45 (346).
 # Nu include regula piese defecte -> deseuri.
@@ -1293,6 +1374,10 @@ if launchPoint == 'CXRECALCTOTALCOST':
   finally:
    if invuseSet1693:
     invuseSet1693.close()
+  try:
+   alignReturnActualDate1724(mbo.getLong('INVUSEID'))
+  except Exception as ex1724:
+   service.log_info('*** #1724 align ACTUALDATE: ' + str(ex1724))
 # Ticket #1751 - validarea campului Preluat de la
 if launchPoint == 'CX1751ISSUEFROM':
  validateRotAssetPerson1751(mbo)
