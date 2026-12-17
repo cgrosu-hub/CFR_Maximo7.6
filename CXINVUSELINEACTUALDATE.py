@@ -1,9 +1,5 @@
 # AUTOSCRIPT: CXINVUSELINEACTUALDATE
-# DESCRIPTION: Singurul loc care copiaza INVUSE.CXDATABON in INVUSELINE.ACTUALDATE.
-#              LP: INVUSELINE / Save / Before Save, Add si Update.
-#              Inclusiv RETURN: data bonului trece prin MBO ca finalizarea sa
-#              prinda perioada financiara deschisa. Dupa commit, #1724 muta
-#              prin SQL ACTUALDATE si CXDOCUMENTDATE pe COSTDATE-ul stratului.
+# DESCRIPTION: Copy Bon CFR date to INVUSELINE.ACTUALDATE before save.
 # AUTHOR: Cristian Grosu / Irina Prodan
 from psdi.mbo import MboConstants
 
