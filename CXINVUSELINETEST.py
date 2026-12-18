@@ -2,15 +2,16 @@
 # AUTOSCRIPT:			CXINVUSELINETEST
 # DESCRIPTION:			Invuseline object Script
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina/ CristiG
-# Version:              6
+# Version:              8
 # Created:				08-06-2023
-# Updated:				17-12-2026
+# Updated:				18-12-2026
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
 # #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
 # #1745: copiere Mijloc fix de pe antet pe linie
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
-# #1724: dupa commit, ACTUALDATE al returului = ACTUALDATE al ISSUE-ului returnat + 1 minut. Nu atinge INVLIFOFIFOCOST.
+# #1724: dupa commit, ACTUALDATE retur = CXDATABON daca e dupa ISSUE, altfel ISSUE + 1 minut. Aceeasi data pe MATUSETRANS si CXSTOCURI.
+#        Strat nou de retur (REFOBJECTID = MATUSETRANS de RETURN): COSTDATE = data intrarii din CXSTOCURI.
 # #1606: TRANSFER rotativ LABOR->LABOR, alta balanta: 8XXTEMP=8035 pe sursa; destinatarul pe linie doar in acelasi site
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
@@ -168,9 +169,14 @@ def applyIssueDebitActivitate1724(line):
  if nou != vechi:
   service.log_info('*** #1724 GLDEBITACCT ' + vechi + ' -> ' + nou)
   line.setValue('GLDEBITACCT', nou, line.NOACCESSCHECK | line.NOVALIDATION)
+def return_actual_ms(issue_ms, bon_ms):
+ # CXDATABON doar daca e strict dupa consum. Altfel consum + 1 minut.
+ if bon_ms is not None and bon_ms > issue_ms:
+  return bon_ms
+ return issue_ms + 60000
 def alignReturnActualDate1724(invuseId):
  # Dupa COMMIT, SQL. Nu atinge INVLIFOFIFOCOST.
- # ACTUALDATE retur = ACTUALDATE al ISSUE-ului legat (ISSUEID) + 1 minut.
+ # ACTUALDATE retur = CXDATABON daca e dupa ISSUE, altfel ISSUE + 1 minut.
  from java.sql import Timestamp
  mx = MXServer.getMXServer()
  ui = mx.getSystemUserInfo()
@@ -195,12 +201,14 @@ def alignReturnActualDate1724(invuseId):
   rs = None
   try:
    rs = stmt.executeQuery(
-    "SELECT R.MATUSETRANSID, R.INVUSELINEID, I.ACTUALDATE "
+    "SELECT R.MATUSETRANSID, R.INVUSELINEID, I.ACTUALDATE, U.CXDATABON "
     "FROM MATUSETRANS R JOIN MATUSETRANS I ON I.MATUSETRANSID=R.ISSUEID "
+    "JOIN INVUSE U ON U.INVUSEID=R.INVUSEID "
     "WHERE R.INVUSEID=%s AND R.ISSUETYPE='RETURN' AND R.ISSUEID IS NOT NULL "
     "AND I.ACTUALDATE IS NOT NULL" % long(invuseId))
    while rs.next():
-    rows.append((rs.getLong(1), rs.getLong(2), rs.getTimestamp(3)))
+    bon = rs.getTimestamp(4)
+    rows.append((rs.getLong(1), rs.getLong(2), rs.getTimestamp(3), None if bon is None else bon))
   finally:
    close_q(rs, stmt)
   if not rows:
@@ -211,15 +219,16 @@ def alignReturnActualDate1724(invuseId):
   ps_line = con.prepareStatement("UPDATE INVUSELINE SET ACTUALDATE=? WHERE INVUSELINEID=?")
   try:
    by_line = {}
-   for mid, lid, issue_date in rows:
-    plus = Timestamp(issue_date.getTime() + 60000)
-    ps_use.setTimestamp(1, plus)
+   for mid, lid, issue_date, bon_date in rows:
+    chosen = return_actual_ms(issue_date.getTime(), None if bon_date is None else bon_date.getTime())
+    stamp = Timestamp(chosen)
+    ps_use.setTimestamp(1, stamp)
     ps_use.setLong(2, mid)
     ps_use.executeUpdate()
-    ps_j.setTimestamp(1, plus)
+    ps_j.setTimestamp(1, stamp)
     ps_j.setLong(2, mid)
     ps_j.executeUpdate()
-    by_line.setdefault(lid, set()).add(plus.getTime())
+    by_line.setdefault(lid, set()).add(chosen)
    for lid, stamps in by_line.items():
     if len(stamps) != 1:
      service.log_info('*** #1724 linie %s are mai multe ISSUE; ACTUALDATE liniei neschimbat ***' % lid)
@@ -228,7 +237,7 @@ def alignReturnActualDate1724(invuseId):
     ps_line.setLong(2, lid)
     ps_line.executeUpdate()
    con.commit()
-   service.log_info('*** #1724 retur ACTUALDATE = ISSUE + 1 min, tranzactii=%s ***' % len(rows))
+   service.log_info('*** #1724 retur ACTUALDATE = CXDATABON sau ISSUE + 1 min, tranzactii=%s ***' % len(rows))
   finally:
    for ps in (ps_use, ps_j, ps_line):
     try:
@@ -237,6 +246,172 @@ def alignReturnActualDate1724(invuseId):
      pass
  except Exception as ex:
   service.log_info('*** #1724 align ACTUALDATE esuat: ' + str(ex))
+  if con is not None:
+   try:
+    con.rollback()
+   except Exception:
+    pass
+ finally:
+  if con is not None:
+   try:
+    db.freeConnection(key)
+   except Exception:
+    pass
+def fifo_layer_date(rows, issue_id):
+ # rows: (id, date_ms, refid sau None, qty_micro, ref_id).
+ # Intrarile (qty>0) deschid stratul; iesirile consuma cel mai vechi.
+ # Aceeasi data: refid mic (None = 0), apoi id.
+ ordered = sorted(rows, key=lambda r: (r[1], 0 if r[2] is None else r[2], r[0]))
+ buckets = []
+ for row in ordered:
+  qty = row[3]
+  if qty > 0:
+   buckets.append([row[1], qty])
+   continue
+  if qty == 0:
+   continue
+  need = -qty
+  first = None
+  for b in buckets:
+   if need <= 0:
+    break
+   if b[1] <= 0:
+    continue
+   take = b[1] if b[1] < need else need
+   if first is None:
+    first = b[0]
+   b[1] -= take
+   need -= take
+  if row[4] == issue_id:
+   return first
+ return None
+def _fifo_layer_date_selfcheck():
+ def row(i, d, ref, qty, ref_id=None):
+  return (i, d, ref, int(round(qty * 1000000)), ref_id)
+ if fifo_layer_date([
+   row(1, 100, None, 15),
+   row(2, 300, 116517, -15, 116517),
+  ], 116517) != 100:
+  raise ValueError("fifo: consumul trebuie sa ia data intrarii")
+ if fifo_layer_date([
+   row(1, 100, None, 10),
+   row(2, 200, 1, -10, 1),
+   row(3, 300, None, 10),
+   row(4, 400, 2, -4, 2),
+  ], 2) != 300:
+  raise ValueError("fifo: stratul vechi epuizat")
+ if fifo_layer_date([
+   row(1, 100, 5, 10),
+   row(2, 200, 9, 10),
+   row(3, 300, 3, -15, 3),
+  ], 3) != 100:
+  raise ValueError("fifo: consum pe doua straturi ia data cea mai veche")
+ if fifo_layer_date([row(1, 100, 9, 1), row(2, 100, 5, 1)], 7) is not None:
+  raise ValueError("fifo: issue lipsa")
+ if return_actual_ms(100, 200) != 200:
+  raise ValueError("retur: CXDATABON dupa consum")
+ if return_actual_ms(100, 100) != 60100:
+  raise ValueError("retur: CXDATABON egal cu consumul")
+ if return_actual_ms(100, 50) != 60100:
+  raise ValueError("retur: CXDATABON inaintea consumului")
+ if return_actual_ms(100, None) != 60100:
+  raise ValueError("retur: fara CXDATABON")
+def alignReturnCostDate1724(invuseId):
+ # Stratul nou creat de RETURN primeste COSTDATE din CXSTOCURI.
+ # Daca Maximo a pus cantitatea inapoi pe stratul vechi, nu exista rand nou: nu se atinge.
+ from java.sql import Timestamp
+ mx = MXServer.getMXServer()
+ ui = mx.getSystemUserInfo()
+ db = mx.getDBManager()
+ key = ui.getConnectionKey()
+ con = None
+ def close_q(rs, stmt):
+  if rs is not None:
+   try:
+    rs.close()
+   except Exception:
+    pass
+  if stmt is not None:
+   try:
+    stmt.close()
+   except Exception:
+    pass
+ try:
+  con = db.getConnection(key)
+  returns = []
+  stmt = con.createStatement()
+  rs = None
+  try:
+   rs = stmt.executeQuery(
+    "SELECT R.MATUSETRANSID, R.ISSUEID, R.ITEMNUM, R.SITEID, R.STORELOC "
+    "FROM MATUSETRANS R WHERE R.INVUSEID=%s AND R.ISSUETYPE='RETURN' "
+    "AND R.ISSUEID IS NOT NULL" % long(invuseId))
+   while rs.next():
+    returns.append((rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4), rs.getString(5)))
+  finally:
+   close_q(rs, stmt)
+  if not returns:
+   return
+  ps_layer = con.prepareStatement(
+   "SELECT INVLIFOFIFOCOSTID FROM INVLIFOFIFOCOST "
+   "WHERE REFOBJECT='MATUSETRANS' AND REFOBJECTID=?")
+  ps_cost = con.prepareStatement(
+   "SELECT UNITCOST FROM CXSTOCURI WHERE CXREFMBO='MATUSETRANS' AND CXREFID=? "
+   "AND CXQTY<0 AND UNITCOST IS NOT NULL FETCH FIRST 1 ROW ONLY")
+  ps_rows = con.prepareStatement(
+   "SELECT CXSTOCURIID, CXDOCUMENTDATE, CXREFID, CXQTY FROM CXSTOCURI "
+   "WHERE ITEMNUM=? AND SITEID=? AND LOCATION=? AND CXDOCUMENTDATE IS NOT NULL "
+   "AND CXQTY IS NOT NULL AND UNITCOST IS NOT NULL AND ABS(UNITCOST - ?) < 0.0000001")
+  ps_upd = con.prepareStatement(
+   "UPDATE INVLIFOFIFOCOST SET COSTDATE=? WHERE REFOBJECT='MATUSETRANS' AND REFOBJECTID=?")
+  updated = 0
+  try:
+   for ret_id, issue_id, item, site, loc in returns:
+    if item is None or site is None or loc is None:
+     continue
+    ps_layer.setLong(1, ret_id)
+    rs = ps_layer.executeQuery()
+    has_layer = rs.next()
+    rs.close()
+    if not has_layer:
+     continue
+    ps_cost.setLong(1, issue_id)
+    rs = ps_cost.executeQuery()
+    cost = rs.getBigDecimal(1) if rs.next() else None
+    rs.close()
+    if cost is None:
+     service.log_info('*** #1724 COSTDATE: ISSUE %s fara pret in CXSTOCURI ***' % issue_id)
+     continue
+    ps_rows.setString(1, item.strip())
+    ps_rows.setString(2, site.strip())
+    ps_rows.setString(3, loc.strip())
+    ps_rows.setBigDecimal(4, cost)
+    rs = ps_rows.executeQuery()
+    rows = []
+    while rs.next():
+     ref = rs.getLong(3)
+     if rs.wasNull():
+      ref = None
+     rows.append((rs.getLong(1), rs.getTimestamp(2).getTime(), ref,
+      int(round(rs.getDouble(4) * 1000000)), ref))
+    rs.close()
+    found = fifo_layer_date(rows, issue_id)
+    if found is None:
+     service.log_info('*** #1724 COSTDATE: nu am gasit intrarea pentru ISSUE %s ***' % issue_id)
+     continue
+    ps_upd.setTimestamp(1, Timestamp(found))
+    ps_upd.setLong(2, ret_id)
+    updated += ps_upd.executeUpdate()
+   con.commit()
+   service.log_info('*** #1724 COSTDATE straturi retur actualizate=%s ***' % updated)
+  finally:
+   for ps in (ps_layer, ps_cost, ps_rows, ps_upd):
+    try:
+     ps.close()
+    except Exception:
+     pass
+ except Exception as ex:
+  service.log_info('*** #1724 align COSTDATE esuat: ' + str(ex))
   if con is not None:
    try:
     con.rollback()
@@ -1378,6 +1553,10 @@ if launchPoint == 'CXRECALCTOTALCOST':
    alignReturnActualDate1724(mbo.getLong('INVUSEID'))
   except Exception as ex1724:
    service.log_info('*** #1724 align ACTUALDATE: ' + str(ex1724))
+  try:
+   alignReturnCostDate1724(mbo.getLong('INVUSEID'))
+  except Exception as exCost:
+   service.log_info('*** #1724 align COSTDATE: ' + str(exCost))
 # Ticket #1751 - validarea campului Preluat de la
 if launchPoint == 'CX1751ISSUEFROM':
  validateRotAssetPerson1751(mbo)
