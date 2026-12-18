@@ -5,6 +5,7 @@
 # Adaugata tratarea transferurilor de cazarmament LABOR -> LABOR (COMMODITYGROUP 31):copiaza nota contabila suplimentara din INVUSELINE (CXDEBITOBINV/CXCREDITOBINV)in MATRECTRANS (CXDEBITEXTRA/CXCREDITEXTRA), pastrand logica existenta pentru CXISSUEFROM.
 # Ticket #1623 row 5: SHIPRECEIPT source lookup uses FROMSITEID; TRANSFER keeps SITEID.SHIPRECEIPT LABOR->LABOR cod 31 uses destination 8035=8XXTEMP.
 # #1606: la receptie, nota primitorului 8035=8XXTEMP se pune pe TRANSFER-ul care intra in LABOR, nu pe SHIPRECEIPT catre holding.
+# #1606: aceeasi regionala, SHIPRECEIPT LABOR->LABOR, alta balanta: creditul 48109/45119 devine 8XXTEMP. Debitul ramane.
 # Folosinta LABOR->LABOR: inchide randul de pe locatia sursa a bonului, inclusiv cand receptia trece prin holding.
 from psdi.mbo import Mbo, MboConstants
 from psdi.server import MXServer
@@ -136,6 +137,57 @@ def aplicaNotaPrimitor1606(transaction):
  if transaction.isNull('CXISSUEFROM') and not linie.isNull('CXISSUEFROM'):
   transaction.setValue('CXISSUEFROM', linie.getString('CXISSUEFROM'), transaction.NOACCESSCHECK | transaction.NOVALIDATION)
  service.log_info('*** #1606 nota primitor ' + transaction.getString('FROMSTORELOC') + ' -> ' + transaction.getString('TOSTORELOC') + ' ' + transaction.getString('GLDEBITACCT'))
+ return True
+def creditReceptie1606(credit, sep='-'):
+ if not credit:
+  return credit
+ parts = credit.split(sep)
+ if len(parts) < 4 or parts[3] not in ('4810900000', '4511900000'):
+  return credit
+ parts[3] = '8XXTEMP000'
+ return sep.join(parts)
+def eCreditReceptie1606(issuetype, usetype, toMbo, siteMbo, tipSursa, tipDest, rotativ, balSursa, balDest, toLinie, toSite, siteLinie, commodity, tostoreloc):
+ if issuetype != 'SHIPRECEIPT' or usetype != 'TRANSFER':
+  return False
+ if tipSursa != 'LABOR' or tipDest != 'LABOR':
+  return False
+ if not rotativ:
+  return False
+ if not balSursa or not balDest or balSursa == balDest:
+  return False
+ if tostoreloc and 'CASARE' in tostoreloc:
+  return False
+ if commodity == '31':
+  return False
+ if not siteLinie or siteLinie != toSite:
+  return False
+ if toMbo != toLinie or siteMbo != toSite:
+  return False
+ return True
+def aplicaCreditReceptie1606(transaction):
+ if transaction.getString('ISSUETYPE') != 'SHIPRECEIPT' or transaction.isNull('INVUSELINEID'):
+  return False
+ if transaction.getString('SITEID') != transaction.getString('FROMSITEID'):
+  return False
+ linie = transaction.getMboSet('$CX1606RECLINIE', 'INVUSELINE', 'invuselineid=:invuselineid').getMbo(0)
+ if linie is None:
+  return False
+ rotativ = (not transaction.isNull('ROTASSETNUM') and transaction.getString('ROTASSETNUM').strip() != '') or (not linie.isNull('ROTASSETNUM') and linie.getString('ROTASSETNUM').strip() != '')
+ if not rotativ:
+  item = transaction.getMboSet('$CX1606RECITEM', 'ITEM', 'itemnum=:itemnum').getMbo(0)
+  rotativ = item is not None and item.getBoolean('ROTATING')
+ sursa = transaction.getMboSet('$CX1606RECSURSA', 'LOCATIONS', "location='"+transaction.getString('FROMSTORELOC')+"' and siteid='"+transaction.getString('FROMSITEID')+"' and orgid=:orgid").getMbo(0)
+ dest = transaction.getMboSet('$CX1606RECDEST', 'LOCATIONS', "location='"+transaction.getString('TOSTORELOC')+"' and siteid='"+transaction.getString('SITEID')+"' and orgid=:orgid").getMbo(0)
+ if sursa is None or dest is None:
+  return False
+ if not eCreditReceptie1606(transaction.getString('ISSUETYPE'), linie.getString('USETYPE'), transaction.getString('TOSTORELOC'), transaction.getString('SITEID'), sursa.getString('TYPE'), dest.getString('TYPE'), rotativ, sursa.getString('CXBALGESTIUNE'), dest.getString('CXBALGESTIUNE'), linie.getString('TOSTORELOC'), linie.getString('TOSITEID'), linie.getString('SITEID'), linie.getString('COMMODITYGROUP'), linie.getString('TOSTORELOC')):
+  return False
+ vechi = transaction.getString('GLCREDITACCT')
+ nou = creditReceptie1606(vechi, delimitator)
+ if nou == vechi:
+  return False
+ transaction.setValue('GLCREDITACCT', nou, transaction.NOACCESSCHECK | transaction.NOVALIDATION)
+ service.log_info('*** #1606 credit receptie ' + vechi + ' -> ' + nou)
  return True
 # Running Code
 dialogId = findDialogId()
@@ -633,6 +685,8 @@ if launchPoint == 'CXRECEPTIE':
       contDebitComplet=service.invokeScript("CXMATRECTRANS_HELP","verif_gestiune_magazie",[result,balDestMagazie,contCreditComplet,mbo])
       #finalizeaza prima nota contabila de la receptia in regionala destinatie
       service.invokeScript("CXMATRECTRANS_HELP","setDebitCreditAccount",[contDebitComplet, contCreditComplet,app,mbo])
+   # #1606 - aceeasi regionala: dupa nota standard, creditul 48109/45119 devine 8XXTEMP
+   aplicaCreditReceptie1606(mbo)
   else:
    GestSursa = mbo.getMboSet('$CX_GESTSURSA', 'LOCATIONS', "location=:fromstoreloc and orgid=:orgid and siteid=:fromsiteid").getMbo(0)
    if GestSursa:
