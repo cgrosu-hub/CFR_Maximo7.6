@@ -5,8 +5,6 @@
 # Version:              8
 # Created:				08-06-2023
 # Updated:				18-12-2026
-# #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
-# #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
 # #1745: copiere Mijloc fix de pe antet pe linie
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
