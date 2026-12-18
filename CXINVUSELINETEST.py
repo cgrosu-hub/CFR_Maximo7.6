@@ -257,11 +257,13 @@ def alignReturnActualDate1724(invuseId):
     db.freeConnection(key)
    except Exception:
     pass
+def fifo_row_key(r):
+ # Aceeasi data: refid mic (None = 0), apoi id. Fara lambda: Jython da Mark invalid.
+ return (r[1], 0 if r[2] is None else r[2], r[0])
 def fifo_layer_date(rows, issue_id):
  # rows: (id, date_ms, refid sau None, qty_micro, ref_id).
  # Intrarile (qty>0) deschid stratul; iesirile consuma cel mai vechi.
- # Aceeasi data: refid mic (None = 0), apoi id.
- ordered = sorted(rows, key=lambda r: (r[1], 0 if r[2] is None else r[2], r[0]))
+ ordered = sorted(rows, key=fifo_row_key)
  buckets = []
  for row in ordered:
   qty = row[3]
