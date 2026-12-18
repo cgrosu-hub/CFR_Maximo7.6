@@ -2,15 +2,15 @@
 # AUTOSCRIPT:			CXINVUSELINETEST
 # DESCRIPTION:			Invuseline object Script
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina/ CristiG
-# Version:              6
+# Version:              8
 # Created:				08-06-2023
-# Updated:				17-12-2026
+# Updated:				18-12-2026
 # #1623: cazarmament LABOR->LABOR cross-site - conturi expeditor/destinatar
 # #1690: la TRANSFER din magazie normala, codul secundar nu influenteaza contul de stoc; se foloseste COMMODITYGROUP
 # #1745: copiere Mijloc fix de pe antet pe linie
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
-# #1724: dupa commit, ACTUALDATE al returului = ACTUALDATE al ISSUE-ului returnat + 1 minut.
+# #1724: dupa commit, ACTUALDATE retur = CXDATABON daca e dupa ISSUE, altfel ISSUE + 1 minut. Aceeasi data pe MATUSETRANS si CXSTOCURI.
 #        Strat nou de retur (REFOBJECTID = MATUSETRANS de RETURN): COSTDATE = data intrarii din CXSTOCURI.
 # #1606: TRANSFER rotativ LABOR->LABOR, alta balanta: 8XXTEMP=8035 pe sursa; destinatarul pe linie doar in acelasi site
 #-------------------------------------------------------------
@@ -169,9 +169,14 @@ def applyIssueDebitActivitate1724(line):
  if nou != vechi:
   service.log_info('*** #1724 GLDEBITACCT ' + vechi + ' -> ' + nou)
   line.setValue('GLDEBITACCT', nou, line.NOACCESSCHECK | line.NOVALIDATION)
+def return_actual_ms(issue_ms, bon_ms):
+ # CXDATABON doar daca e strict dupa consum. Altfel consum + 1 minut.
+ if bon_ms is not None and bon_ms > issue_ms:
+  return bon_ms
+ return issue_ms + 60000
 def alignReturnActualDate1724(invuseId):
  # Dupa COMMIT, SQL. Nu atinge INVLIFOFIFOCOST.
- # ACTUALDATE retur = ACTUALDATE al ISSUE-ului legat (ISSUEID) + 1 minut.
+ # ACTUALDATE retur = CXDATABON daca e dupa ISSUE, altfel ISSUE + 1 minut.
  from java.sql import Timestamp
  mx = MXServer.getMXServer()
  ui = mx.getSystemUserInfo()
@@ -196,12 +201,14 @@ def alignReturnActualDate1724(invuseId):
   rs = None
   try:
    rs = stmt.executeQuery(
-    "SELECT R.MATUSETRANSID, R.INVUSELINEID, I.ACTUALDATE "
+    "SELECT R.MATUSETRANSID, R.INVUSELINEID, I.ACTUALDATE, U.CXDATABON "
     "FROM MATUSETRANS R JOIN MATUSETRANS I ON I.MATUSETRANSID=R.ISSUEID "
+    "JOIN INVUSE U ON U.INVUSEID=R.INVUSEID "
     "WHERE R.INVUSEID=%s AND R.ISSUETYPE='RETURN' AND R.ISSUEID IS NOT NULL "
     "AND I.ACTUALDATE IS NOT NULL" % long(invuseId))
    while rs.next():
-    rows.append((rs.getLong(1), rs.getLong(2), rs.getTimestamp(3)))
+    bon = rs.getTimestamp(4)
+    rows.append((rs.getLong(1), rs.getLong(2), rs.getTimestamp(3), None if bon is None else bon))
   finally:
    close_q(rs, stmt)
   if not rows:
@@ -212,15 +219,16 @@ def alignReturnActualDate1724(invuseId):
   ps_line = con.prepareStatement("UPDATE INVUSELINE SET ACTUALDATE=? WHERE INVUSELINEID=?")
   try:
    by_line = {}
-   for mid, lid, issue_date in rows:
-    plus = Timestamp(issue_date.getTime() + 60000)
-    ps_use.setTimestamp(1, plus)
+   for mid, lid, issue_date, bon_date in rows:
+    chosen = return_actual_ms(issue_date.getTime(), None if bon_date is None else bon_date.getTime())
+    stamp = Timestamp(chosen)
+    ps_use.setTimestamp(1, stamp)
     ps_use.setLong(2, mid)
     ps_use.executeUpdate()
-    ps_j.setTimestamp(1, plus)
+    ps_j.setTimestamp(1, stamp)
     ps_j.setLong(2, mid)
     ps_j.executeUpdate()
-    by_line.setdefault(lid, set()).add(plus.getTime())
+    by_line.setdefault(lid, set()).add(chosen)
    for lid, stamps in by_line.items():
     if len(stamps) != 1:
      service.log_info('*** #1724 linie %s are mai multe ISSUE; ACTUALDATE liniei neschimbat ***' % lid)
@@ -229,7 +237,7 @@ def alignReturnActualDate1724(invuseId):
     ps_line.setLong(2, lid)
     ps_line.executeUpdate()
    con.commit()
-   service.log_info('*** #1724 retur ACTUALDATE = ISSUE + 1 min, tranzactii=%s ***' % len(rows))
+   service.log_info('*** #1724 retur ACTUALDATE = CXDATABON sau ISSUE + 1 min, tranzactii=%s ***' % len(rows))
   finally:
    for ps in (ps_use, ps_j, ps_line):
     try:
@@ -300,6 +308,14 @@ def _fifo_layer_date_selfcheck():
   raise ValueError("fifo: consum pe doua straturi ia data cea mai veche")
  if fifo_layer_date([row(1, 100, 9, 1), row(2, 100, 5, 1)], 7) is not None:
   raise ValueError("fifo: issue lipsa")
+ if return_actual_ms(100, 200) != 200:
+  raise ValueError("retur: CXDATABON dupa consum")
+ if return_actual_ms(100, 100) != 60100:
+  raise ValueError("retur: CXDATABON egal cu consumul")
+ if return_actual_ms(100, 50) != 60100:
+  raise ValueError("retur: CXDATABON inaintea consumului")
+ if return_actual_ms(100, None) != 60100:
+  raise ValueError("retur: fara CXDATABON")
 def alignReturnCostDate1724(invuseId):
  # Stratul nou creat de RETURN primeste COSTDATE din CXSTOCURI.
  # Daca Maximo a pus cantitatea inapoi pe stratul vechi, nu exista rand nou: nu se atinge.
