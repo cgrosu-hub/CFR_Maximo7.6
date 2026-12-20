@@ -1,6 +1,6 @@
 #-----------------------------
 # AUTOSCRIPT:   CXMATRECTRANSTEST, RECEPTIE FURNIZORI
-# VERSION:      2.0
+# VERSION:      3.0
 # UPDATE 18.09.2026 - Ticket #1623
 # Adaugata tratarea transferurilor de cazarmament LABOR -> LABOR (COMMODITYGROUP 31):copiaza nota contabila suplimentara din INVUSELINE (CXDEBITOBINV/CXCREDITOBINV)in MATRECTRANS (CXDEBITEXTRA/CXCREDITEXTRA), pastrand logica existenta pentru CXISSUEFROM.
 # Ticket #1623 row 5: SHIPRECEIPT source lookup uses FROMSITEID; TRANSFER keeps SITEID.SHIPRECEIPT LABOR->LABOR cod 31 uses destination 8035=8XXTEMP.
