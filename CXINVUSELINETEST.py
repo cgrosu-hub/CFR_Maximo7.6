@@ -2,9 +2,9 @@
 # AUTOSCRIPT:			CXINVUSELINETEST
 # DESCRIPTION:			Invuseline object Script
 # AUTHOR:				Silviu Capustinschi/ Andreea / Irina/ CristiG
-# Version:              8
+# Version:              9
 # Created:				08-06-2023
-# Updated:				18-12-2026
+# Updated:				21-12-2026
 # #1745: copiere Mijloc fix de pe antet pe linie
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
@@ -359,9 +359,11 @@ def alignReturnCostDate1724(invuseId):
    "SELECT UNITCOST FROM CXSTOCURI WHERE CXREFMBO='MATUSETRANS' AND CXREFID=? "
    "AND CXQTY<0 AND UNITCOST IS NOT NULL FETCH FIRST 1 ROW ONLY")
   ps_rows = con.prepareStatement(
-   "SELECT CXSTOCURIID, CXDOCUMENTDATE, CXREFID, CXQTY FROM CXSTOCURI "
+   # INITIAL: CXQTY null, cantitatea e in CXCURBAL
+   "SELECT CXSTOCURIID, CXDOCUMENTDATE, CXREFID, COALESCE(CXQTY, CXCURBAL) FROM CXSTOCURI "
    "WHERE ITEMNUM=? AND SITEID=? AND LOCATION=? AND CXDOCUMENTDATE IS NOT NULL "
-   "AND CXQTY IS NOT NULL AND UNITCOST IS NOT NULL AND ABS(UNITCOST - ?) < 0.0000001")
+   "AND (CXQTY IS NOT NULL OR CXREF='INITIAL') AND COALESCE(CXQTY, CXCURBAL) IS NOT NULL "
+   "AND UNITCOST IS NOT NULL AND ABS(UNITCOST - ?) < 0.0000001")
   ps_upd = con.prepareStatement(
    "UPDATE INVLIFOFIFOCOST SET COSTDATE=? WHERE REFOBJECT='MATUSETRANS' AND REFOBJECTID=?")
   updated = 0
