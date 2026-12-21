@@ -1,11 +1,10 @@
 #-------------------------------------------------------------
 # AUTOSCRIPT:			CXINVUSELINETEST
 # DESCRIPTION:			Invuseline object Script
-# AUTHOR:				Silviu Capustinschi/ Andreea / Irina/ CristiG
+# AUTHOR:				Andreea / Irina/ CristiG
 # Version:              9
 # Created:				08-06-2023
 # Updated:				21-12-2026
-# #1745: copiere Mijloc fix de pe antet pe linie
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
 # #1724: dupa commit, ACTUALDATE retur = CXDATABON daca e dupa ISSUE, altfel ISSUE + 1 minut. Aceeasi data pe MATUSETRANS si CXSTOCURI.
