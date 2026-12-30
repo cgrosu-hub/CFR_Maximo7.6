@@ -4,12 +4,13 @@
 # AUTHOR:				Andreea / Irina/ CristiG
 # Version:              9
 # Created:				08-06-2023
-# Updated:				21-12-2026
+# Updated:				30-12-2026
 # #1342: pe consum, comp. 5 si 6 ale GLDEBITACCT din CONTROLACC doar daca pe debit sunt inca 00000 / 0000
 # #1728: transfer deseuri nepericuloase, acelasi site: expeditorul ramane pe cazurile 2/3/7/8, credit CXCONTSTOC al codului 45 (346)
 # #1724: dupa commit, ACTUALDATE retur = CXDATABON daca e dupa ISSUE, altfel ISSUE + 1 minut. Aceeasi data pe MATUSETRANS si CXSTOCURI.
 #        Strat nou de retur (REFOBJECTID = MATUSETRANS de RETURN): COSTDATE = data intrarii din CXSTOCURI.
 # #1606: TRANSFER rotativ LABOR->LABOR, alta balanta: 8XXTEMP=8035 pe sursa; destinatarul pe linie doar in acelasi site
+# CXGLMAGAZIE: pe consum, segmentele 3, 5 si 6 din GLDEBITACCT vin din CXGL03, CXGL05, CXGL06 daca pe linie sunt inca implicite
 #-------------------------------------------------------------
 from psdi.mbo import Mbo, MboConstants
 from psdi.server import MXServer
@@ -165,6 +166,49 @@ def applyIssueDebitActivitate1724(line):
  nou = glDebitActivitate1724(vechi, loc.getString('CONTROLACC'), delimitator)
  if nou != vechi:
   service.log_info('*** #1724 GLDEBITACCT ' + vechi + ' -> ' + nou)
+  line.setValue('GLDEBITACCT', nou, line.NOACCESSCHECK | line.NOVALIDATION)
+# CXGLMAGAZIE - pe ISSUE, dupa #1342, segmentele 3, 5 si 6 vin din antet.
+# Se schimba doar daca pe linie sunt inca 00000 / 0000 sau valoarea din CONTROLACC.
+# Valoarea pusa manual pe linie se pastreaza.
+def debitCuSegmenteAntet(debit, gl03, gl05, gl06, control, sep='-'):
+ if not debit:
+  return debit
+ parts = debit.split(sep)
+ if len(parts) < 6:
+  return debit
+ cparts = control.split(sep) if control else []
+ reguli = ((2, gl03, '00000'), (4, gl05, '00000'), (5, gl06, '0000'))
+ for idx, val, implicit in reguli:
+  if not val:
+   continue
+  val = val.strip()
+  if not val or '?' in val:
+   continue
+  cur = parts[idx]
+  controlSeg = cparts[idx].strip() if idx < len(cparts) else ''
+  if cur == implicit or (controlSeg and cur == controlSeg):
+   parts[idx] = val
+ return sep.join(parts)
+def applyIssueSegmenteAntet(line):
+ if line.getString('USETYPE') != 'ISSUE' or line.isNull('GLDEBITACCT'):
+  return
+ owner = line.getOwner()
+ if owner is None or owner.getName() != 'INVUSE' or owner.getString('USETYPE') != 'ISSUE':
+  return
+ gl03 = '' if owner.isNull('CXGL03') else owner.getString('CXGL03')
+ gl05 = '' if owner.isNull('CXGL05') else owner.getString('CXGL05')
+ gl06 = '' if owner.isNull('CXGL06') else owner.getString('CXGL06')
+ control = ''
+ if not line.isNull('FROMSTORELOC'):
+  locSet = line.getMboSet('$CXGLMAGCTRL', 'LOCATIONS', 'location=:fromstoreloc and siteid=:siteid and orgid=:orgid')
+  locSet.reset()
+  loc = locSet.getMbo(0)
+  if loc and not loc.isNull('CONTROLACC'):
+   control = loc.getString('CONTROLACC')
+ vechi = line.getString('GLDEBITACCT')
+ nou = debitCuSegmenteAntet(vechi, gl03, gl05, gl06, control, delimitator)
+ if nou != vechi:
+  service.log_info('*** CXGLMAGAZIE linie ' + vechi + ' -> ' + nou)
   line.setValue('GLDEBITACCT', nou, line.NOACCESSCHECK | line.NOVALIDATION)
 def return_actual_ms(issue_ms, bon_ms):
  # CXDATABON doar daca e strict dupa consum. Altfel consum + 1 minut.
@@ -1387,6 +1431,7 @@ if launchPoint == 'CXINITINVUSELINE':
    mbo.setValue('CXCREDITOBINV', contCreditSuplimentar, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
  # Ticket #1724 - dupa regulile de consum, copiem activitatea si analiza specifica
  applyIssueDebitActivitate1724(mbo)
+ applyIssueSegmenteAntet(mbo)
  #actualizeaza Actualdate de pe liniile bonului cu data introdusa de utilizator pentru bonul de consum
  dataBon = mbo.getOwner().getDate('CXDATABON')
  mbo.setValue('ACTUALDATE', dataBon, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
@@ -1420,6 +1465,7 @@ if launchPoint == 'CXUPDATEINVUSELINE':
    contDebitFinal = contDebit + delimitator + contTransformat[3] + '-00000-0000-0000-0000-000000'
    mbo.setValue('GLDEBITACCT', contDebitFinal, mbo.NOACCESSCHECK | mbo.NOVALIDATION)
    applyIssueDebitActivitate1724(mbo)
+  applyIssueSegmenteAntet(mbo)
  ########## Actualizeaza total linii la nivel de header (INVUSE) ################
  app = mbo.getThisMboSet().getParentApp()
  if app == 'CXINVUSAGE2':
